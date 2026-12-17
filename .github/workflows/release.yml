@@ -35,7 +35,7 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           python3 -m ziglang version
           zig version
-          cargo zigbuild --version
+          cargo zigbuild --help | head -3
 
       - name: Cache cargo registry/build
         uses: actions/cache@v4
