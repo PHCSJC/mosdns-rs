@@ -1,0 +1,98 @@
+name: build-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: test + build x86_64 / aarch64 (glibc 2.17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+
+      - name: Install zig + cargo-zigbuild
+        run: |
+          python3 -m pip install --user --break-system-packages ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild
+          export PATH="$HOME/.local/bin:$PATH"
+          zig version
+          cargo zigbuild --version
+
+      - name: Cache cargo registry/build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-zigbuild-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-zigbuild-
+
+      - name: Unit tests (native release)
+        run: cargo test --release --locked
+
+      - name: Build x86_64 and aarch64 (glibc 2.17 baseline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          export RUSTFLAGS="-C link-arg=-Wl,--build-id=sha1"
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.17
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.17
+
+          X64=target/x86_64-unknown-linux-gnu/release/mosdns-rs
+          ARM=target/aarch64-unknown-linux-gnu/release/mosdns-rs
+          test -x "$X64"
+          test -x "$ARM"
+          VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "--- version ---"
+          "$X64" --version | tee version.txt
+          grep -q "mosdns-rs ${VERSION}$" version.txt
+          echo "--- max GLIBC symbol (x86_64, expect GLIBC_2.17) ---"
+          objdump -T "$X64" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | tee glibc-x64.txt
+          grep -qx 'GLIBC_2.17' glibc-x64.txt
+          echo "--- Build ID / machine ---"
+          readelf -n "$X64" | grep 'Build ID'
+          readelf -n "$ARM" | grep 'Build ID'
+          readelf -h "$ARM" | grep -E 'Class:|Machine:'
+          mkdir -p dist
+          install -m755 "$X64" "dist/mosdns-rs-v${VERSION}-linux-x86_64"
+          install -m755 "$ARM" "dist/mosdns-rs-v${VERSION}-linux-aarch64"
+          sha256sum dist/* | tee dist/SHA256SUMS
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mosdns-rs-v${{ env.VERSION }}-linux-binaries
+          path: |
+            dist/mosdns-rs-v${{ env.VERSION }}-linux-x86_64
+            dist/mosdns-rs-v${{ env.VERSION }}-linux-aarch64
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release create "$TAG" dist/mosdns-rs-v${VERSION}-linux-* dist/SHA256SUMS \
+            --title "$TAG" --generate-notes
+          gh release view "$TAG" --json tagName,assets,url

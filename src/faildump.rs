@@ -23,12 +23,16 @@ struct State {
     recent: VecDeque<Instant>,
     /// 同名同类型查询的最近落盘时间（"qname|qtype" → 时刻）
     seen: HashMap<String, Instant>,
+    /// 上次按保留期/总量清理的时间。清理不再依赖 writes 恰好是 200 的倍数。
+    last_cleanup: Instant,
     writes: u64,
     skipped: u64,
 }
 
 /// 同一个 (qname, qtype) 最多这么久落一次盘
 const SAME_QNAME_INTERVAL: Duration = Duration::from_secs(3600);
+/// 周期清理：最多每小时按 keep_days / max_total 清理一次（由实际写入触发，空闲进程不空转）。
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
 /// seen 表的上限，超过就清理过期项；清理后仍满则本次不落盘
 const SEEN_MAX: usize = 8192;
 
@@ -51,6 +55,7 @@ pub fn init(dir: PathBuf, per_min: usize, keep_days: u64, max_total_mb: u64) {
         max_total,
         recent: VecDeque::new(),
         seen: HashMap::new(),
+        last_cleanup: Instant::now(),
         writes: 0,
         skipped: 0,
     }));
@@ -128,9 +133,11 @@ pub fn dump(stamp: &str, qname: &str, qtype: u16, header: &str, raw_hex: &str) -
 
     st.writes += 1;
 
-    // 每 200 个文件做一次清理
-    if st.writes % 200 == 0 {
+    // 时间触发的定期清理：低失败率（远不到每 200 个文件）时也必须让保留期生效。
+    // 用 last_cleanup 节流，不会每个文件都 read_dir，也不依赖 writes 的倍数。
+    if cleanup_due(st.last_cleanup, now) {
         let (dir, keep_days, max_total) = (st.dir.clone(), st.keep_days, st.max_total);
+        st.last_cleanup = now;
         cleanup(&dir, keep_days, max_total);
     }
     if st.skipped > 0 && st.writes % 200 == 0 {
@@ -166,6 +173,10 @@ fn sanitize(qname: &str) -> String {
         out.push_str("unknown");
     }
     out
+}
+
+fn cleanup_due(last_cleanup: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_cleanup) >= CLEANUP_INTERVAL
 }
 
 /// 按天数 + 总大小清理旧文件
@@ -208,5 +219,19 @@ fn cleanup(dir: &Path, keep_days: u64, max_total: u64) {
         if fs::remove_file(&p).is_ok() {
             total = total.saturating_sub(sz);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_is_due_by_time_not_write_count() {
+        let t0 = Instant::now();
+        assert!(!cleanup_due(t0, t0));
+        assert!(!cleanup_due(t0, t0 + Duration::from_secs(3599)));
+        assert!(cleanup_due(t0, t0 + CLEANUP_INTERVAL));
+        assert!(cleanup_due(t0, t0 + Duration::from_secs(7200)));
     }
 }

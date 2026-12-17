@@ -2,9 +2,17 @@
 //!
 //! 与原版 mosdns 的 https:// 对齐：默认端口 443、路径来自 URL、HTTP/2 多路复用、
 //! 连接复用（一条 h2 连接承载多路请求）。
+//!
+//! v1.1.4 起对上游限流/网关错误做显式降载：
+//! - HTTP 429/5xx 等完整收到的应用层错误**不再清空共享 h2 连接**（那不是连接坏了）；
+//! - 429 尊重 `Retry-After`（缺省 1s），5xx 从 500ms、其它 4xx 从 2s 起指数退避并封顶；
+//! - 冷却期内直接快速失败，让同一查询的其它上游先答，不向坏掉的服务继续加压；
+//! - 每个 DoH 上游最多 8 个在途请求，超出的转发线程有界等待（计入本查询超时预算）；
+//! - 只有传输/协议层错误才丢弃「出错的那条」连接缓存，且不会误清别的线程刚建好的新连接。
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -17,7 +25,14 @@ use crate::dot::tls_config_h2;
 use crate::log;
 use crate::resolve;
 
-const RESOLVE_TTL: Duration = Duration::from_secs(3600);
+pub const DOH_MAX_INFLIGHT: usize = 8;
+const COOLDOWN_429_DEFAULT_SECS: u64 = 1;
+const COOLDOWN_429_MAX_SECS: u64 = 30;
+const COOLDOWN_5XX_BASE_MS: u64 = 500;
+const COOLDOWN_5XX_MAX_SECS: u64 = 5;
+const COOLDOWN_OTHER_BASE_SECS: u64 = 2;
+const COOLDOWN_OTHER_MAX_SECS: u64 = 30;
+const MAX_BACKOFF_SHIFT: u32 = 5;
 
 pub struct DohUpstream {
     pub host: String,
@@ -28,10 +43,92 @@ pub struct DohUpstream {
     tls: Arc<rustls::ClientConfig>,
     idle: Duration,
     rt: tokio::runtime::Runtime,
-    client: Mutex<Option<(SendRequest<Bytes>, Instant)>>,
+    /// 当前缓存的唯一一条 h2 连接。id 用来保证失效只作用于真正出错的那条连接。
+    client: Mutex<Option<ClientConn>>,
+    next_conn_id: AtomicU64,
     picker: resolve::AddrPicker,
     /// (上次出 5xx 的地址下标, 连续次数)：同一地址连续 2 次 5xx 就换下一个地址
     five_xx: Mutex<(usize, u32)>,
+    /// 应用层错误（429/5xx/其它非 200）后的短期指数退避。
+    backoff: Mutex<BackoffState>,
+    /// 在途 DoH 请求数上限（包括等待网络响应的时间）。
+    inflight: Mutex<usize>,
+    inflight_cv: Condvar,
+}
+
+struct ClientConn {
+    id: u64,
+    addr: SocketAddr,
+    send: SendRequest<Bytes>,
+    last: Instant,
+}
+
+#[derive(Default)]
+struct BackoffState {
+    /// 连续失败「轮次」；一次成功立即归零。初始 0，首次失败升到 1。
+    level: u32,
+    until: Option<Instant>,
+    reason: String,
+}
+
+/// exchange 的错误分成两类：HTTP 状态码是完整响应，连接仍然健康；其它才是传输层问题。
+struct DohFailure {
+    msg: String,
+    http_status: Option<u16>,
+    retry_after: Option<Duration>,
+}
+
+impl DohFailure {
+    fn other(msg: String) -> DohFailure {
+        DohFailure {
+            msg,
+            http_status: None,
+            retry_after: None,
+        }
+    }
+}
+
+/// 等待在途名额的 RAII 许可；无论成功、失败还是提前返回都会归还名额并唤醒一个等待者。
+struct DohPermit<'a> {
+    owner: &'a DohUpstream,
+}
+
+impl Drop for DohPermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.owner.inflight.lock() {
+            *g = g.saturating_sub(1);
+            self.owner.inflight_cv.notify_one();
+        }
+    }
+}
+
+/// RFC 7231 Retry-After 的 delta-seconds 形式（doh.pub 实际返回整数秒）；HTTP-date 形式忽略。
+fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
+    let s = headers
+        .get(http::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    s.parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// level：连续失败轮次，从 1 开始。退避随连续失败轮次翻倍，成功即清零。
+fn cooldown_delay(status: u16, retry_after: Option<Duration>, level: u32) -> Duration {
+    let shift = level.saturating_sub(1).min(MAX_BACKOFF_SHIFT);
+    let factor = 1u32 << shift;
+    if status == 429 {
+        retry_after
+            .unwrap_or(Duration::from_secs(COOLDOWN_429_DEFAULT_SECS).saturating_mul(factor))
+            .min(Duration::from_secs(COOLDOWN_429_MAX_SECS))
+    } else if (500..600).contains(&status) {
+        Duration::from_millis(COOLDOWN_5XX_BASE_MS)
+            .saturating_mul(factor)
+            .min(Duration::from_secs(COOLDOWN_5XX_MAX_SECS))
+    } else {
+        Duration::from_secs(COOLDOWN_OTHER_BASE_SECS)
+            .saturating_mul(factor)
+            .min(Duration::from_secs(COOLDOWN_OTHER_MAX_SECS))
+    }
 }
 
 impl DohUpstream {
@@ -70,8 +167,12 @@ impl DohUpstream {
             idle,
             rt,
             client: Mutex::new(None),
+            next_conn_id: AtomicU64::new(0),
             picker: resolve::AddrPicker::new(host, port, bootstrap),
             five_xx: Mutex::new((usize::MAX, 0)),
+            backoff: Mutex::new(BackoffState::default()),
+            inflight: Mutex::new(0),
+            inflight_cv: Condvar::new(),
         }))
     }
 
@@ -82,6 +183,89 @@ impl DohUpstream {
     /// 本次要试的地址候选（多地址故障切换，见 resolve::AddrPicker）
     fn candidates(&self, timeout: Duration) -> Result<Vec<(usize, SocketAddr)>, String> {
         self.picker.candidates(timeout)
+    }
+
+    /// 冷却期内快速失败；只有真正拿到并发许可后才向网络发请求。
+    fn cooldown_error(&self) -> Option<String> {
+        let now = Instant::now();
+        let b = match self.backoff.lock() {
+            Ok(g) => g,
+            Err(_) => return Some("doh backoff state poisoned".to_string()),
+        };
+        if let Some(until) = b.until {
+            if until > now {
+                let left_ms = until.duration_since(now).as_millis();
+                return Some(format!(
+                    "doh backing off ({}ms left, last: {}; level {})",
+                    left_ms, b.reason, b.level
+                ));
+            }
+        }
+        None
+    }
+
+    fn acquire_permit(&self, deadline: Instant) -> Result<DohPermit<'_>, String> {
+        let mut g = self
+            .inflight
+            .lock()
+            .map_err(|_| "doh inflight lock poisoned".to_string())?;
+        loop {
+            if *g < DOH_MAX_INFLIGHT {
+                *g += 1;
+                return Ok(DohPermit { owner: self });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "doh concurrency limit reached (max {}, wait timeout)",
+                    DOH_MAX_INFLIGHT
+                ));
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (ng, _) = self
+                .inflight_cv
+                .wait_timeout(g, wait)
+                .map_err(|_| "doh inflight condvar poisoned".to_string())?;
+            g = ng;
+        }
+    }
+
+    /// 记录一次应用层失败。若已在冷却中（并发请求先后返回同一波错误），只延长到至少相同
+    /// 退避时长，不重复升级 level；返回 (level, 本次冷却时长, 是否是新失败轮次)。
+    fn note_app_failure(
+        &self,
+        status: u16,
+        retry_after: Option<Duration>,
+        detail: &str,
+    ) -> (u32, Duration, bool) {
+        let now = Instant::now();
+        let mut b = match self.backoff.lock() {
+            Ok(g) => g,
+            Err(_) => return (0, Duration::ZERO, false),
+        };
+        let active = b.until.map(|u| u > now).unwrap_or(false);
+        if !active {
+            b.level = b.level.saturating_add(1).min(8);
+        }
+        let delay = cooldown_delay(status, retry_after, b.level);
+        let new_until = now + delay;
+        if b.until.map(|u| u < new_until).unwrap_or(true) {
+            b.until = Some(new_until);
+        }
+        b.reason = detail.to_string();
+        (b.level, delay, !active)
+    }
+
+    /// 收到完整 HTTP 200 即证明服务可用：清零连续 5xx 计数与退避等级。
+    fn note_success(&self) {
+        if let Ok(mut b) = self.backoff.lock() {
+            b.level = 0;
+            b.until = None;
+            b.reason.clear();
+        }
+        if let Ok(mut g) = self.five_xx.lock() {
+            *g = (usize::MAX, 0);
+        }
     }
 
     async fn connect(&self, sa: SocketAddr, timeout: Duration) -> Result<SendRequest<Bytes>, String> {
@@ -110,27 +294,63 @@ impl DohUpstream {
         Ok(send_req)
     }
 
-    fn send_req(&self, sa: SocketAddr, timeout: Duration) -> Result<SendRequest<Bytes>, String> {
-        // 复用连接；空闲超过 idle_timeout 就丢弃重建（对齐 mosdns 的 idleConnTimeout）
+    /// 取一条到指定地址的连接：只复用「同地址、未空闲超时」的那条；每次复用都续 last。
+    /// 返回 (SendRequest, 连接 id)。连接 id 用于传输层错误时精确失效，不误伤新连接。
+    fn send_req(&self, sa: SocketAddr, timeout: Duration) -> Result<(SendRequest<Bytes>, u64), String> {
         {
-            let mut g = self.client.lock().unwrap();
-            if let Some((c, last)) = g.as_mut() {
-                if last.elapsed() < self.idle {
-                    *last = Instant::now();
-                    return Ok(c.clone());
+            let mut g = match self.client.lock() {
+                Ok(g) => g,
+                Err(_) => return Err("doh client cache poisoned".to_string()),
+            };
+            if let Some(c) = g.as_mut() {
+                if c.addr == sa && c.last.elapsed() < self.idle {
+                    c.last = Instant::now();
+                    return Ok((c.send.clone(), c.id));
                 }
+                // 地址不同或空闲超时：只换掉缓存，不影响已经拿到 clones 的在途流。
                 *g = None;
             }
         }
         let c = self.rt.block_on(self.connect(sa, timeout))?;
-        *self.client.lock().unwrap() = Some((c.clone(), Instant::now()));
-        Ok(c)
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut g = match self.client.lock() {
+                Ok(g) => g,
+                Err(_) => return Err("doh client cache poisoned".to_string()),
+            };
+            *g = Some(ClientConn {
+                id,
+                addr: sa,
+                send: c.clone(),
+                last: Instant::now(),
+            });
+        }
+        Ok((c, id))
+    }
+
+    /// 仅当缓存里仍是那条出错的连接时才丢弃；别的线程刚建好的新连接不受影响。
+    fn invalidate_client(&self, failed_id: u64) {
+        if let Ok(mut g) = self.client.lock() {
+            if g.as_ref().map(|c| c.id == failed_id).unwrap_or(false) {
+                *g = None;
+            }
+        }
     }
 
     pub fn query(&self, q: &Msg, timeout: Duration) -> Result<Msg, String> {
-        let bytes = q.pack();
-        // 两次尝试共享总超时
         let deadline = Instant::now() + timeout;
+        if let Some(e) = self.cooldown_error() {
+            return Err(e);
+        }
+        // 并发上限：拿不到名额时最多等到本查询的 deadline，不无限排队。
+        let _permit = self.acquire_permit(deadline)?;
+        // 等名额期间可能有别的并发请求刚刚触发冷却，拿到许可后再看一次。
+        if let Some(e) = self.cooldown_error() {
+            return Err(e);
+        }
+
+        let bytes = q.pack();
+        // 传输层错误最多尝试 2 次（两次共享总超时）；应用层 HTTP 错误不在这里重试。
         for attempt in 0..2 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -138,9 +358,8 @@ impl DohUpstream {
             }
             // 逐个地址试（每个查询最多换 2 个地址，避免把预算耗光）
             let cands = self.candidates(left)?;
-            let mut send_req = None;
+            let mut chosen: Option<(usize, SocketAddr, SendRequest<Bytes>, u64)> = None;
             let mut last_err = String::from("doh: no address");
-            let mut used: Option<(usize, SocketAddr)> = None;
             for (k, (idx, sa)) in cands.iter().enumerate() {
                 if k >= 2 {
                     break;
@@ -150,10 +369,9 @@ impl DohUpstream {
                     break;
                 }
                 match self.send_req(*sa, left) {
-                    Ok(c) => {
+                    Ok((c, conn_id)) => {
                         self.picker.mark_good(*idx);
-                        used = Some((*idx, *sa));
-                        send_req = Some(c);
+                        chosen = Some((*idx, *sa, c, conn_id));
                         break;
                     }
                     Err(e) => {
@@ -165,8 +383,8 @@ impl DohUpstream {
                     }
                 }
             }
-            let send_req = match send_req {
-                Some(c) => c,
+            let (idx, sa, send_req, conn_id) = match chosen {
+                Some(x) => x,
                 None => {
                     self.picker.invalidate();
                     if attempt == 1 {
@@ -178,21 +396,21 @@ impl DohUpstream {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rt.block_on(self.exchange(send_req, bytes.clone(), left)) {
                 Ok(resp) => {
-                    // 成功一次就把"连续 5xx"清零
-                    *self.five_xx.lock().unwrap() = (usize::MAX, 0);
+                    self.note_success();
                     let mut m = Msg::parse(&resp)?;
                     m.id = q.id;
                     return Ok(m);
                 }
                 Err(e) => {
-                    // 连接可能已失效：清掉缓存重来一次
-                    *self.client.lock().unwrap() = None;
-                    // HTTP 5xx 是"上游服务出错"，把用的是哪个地址标出来（否则查不出是谁在抽风）；
-                    // 同一个地址连续两次 5xx 就换个地址（地址本身可能是坏的）。
-                    let is_5xx = e.contains("http status 5");
-                    if is_5xx {
-                        if let Some((idx, sa)) = used {
-                            let mut g = self.five_xx.lock().unwrap();
+                    if let Some(status) = e.http_status {
+                        // ★ 应用层响应（429/5xx 等）：h2 连接是好的，绝不清 client 缓存。
+                        //   返回 Err 让 forward 其它上游立即胜出；本 upstream 进入短期退避。
+                        let is_5xx = (500..600).contains(&status);
+                        if is_5xx {
+                            let mut g = match self.five_xx.lock() {
+                                Ok(g) => g,
+                                Err(_) => return Err(e.msg),
+                            };
                             if g.0 == idx {
                                 g.1 = g.1.saturating_add(1);
                             } else {
@@ -209,18 +427,37 @@ impl DohUpstream {
                                     ));
                                 }
                             }
-                            let e = format!("{} ({})", e, sa);
-                            if attempt == 1 {
-                                return Err(e);
-                            }
-                            log::debug(format!("doh retry after error: {}", e));
-                            continue;
                         }
+                        let ret = if is_5xx {
+                            format!("{} ({})", e.msg, sa)
+                        } else {
+                            e.msg.clone()
+                        };
+                        let detail = format!("{} on {}", e.msg, sa);
+                        let (level, delay, new_episode) =
+                            self.note_app_failure(status, e.retry_after, &detail);
+                        if new_episode && log::enabled(log::LV_DEBUG) {
+                            log::debug(format!(
+                                "doh backoff {}ms (level {}) after {} on {}",
+                                delay.as_millis(),
+                                level,
+                                e.msg,
+                                sa
+                            ));
+                        }
+                        // 不在本查询内立即重试同一限流服务，避免把 429/502 放大成重试风暴。
+                        return Err(ret);
                     }
+
+                    // 传输/协议错误：只失效实际出错的那条连接，再按原策略重试一次。
+                    let msg = e.msg;
+                    self.invalidate_client(conn_id);
                     if attempt == 1 {
-                        return Err(e);
+                        return Err(msg);
                     }
-                    log::debug(format!("doh retry after error: {}", e));
+                    if log::enabled(log::LV_DEBUG) {
+                        log::debug(format!("doh retry after error: {}", msg));
+                    }
                 }
             }
         }
@@ -232,7 +469,7 @@ impl DohUpstream {
         send_req: SendRequest<Bytes>,
         body: Vec<u8>,
         timeout: Duration,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, DohFailure> {
         let uri = format!("https://{}{}", self.authority, self.path);
         let req = Request::builder()
             .method(Method::POST)
@@ -241,27 +478,34 @@ impl DohUpstream {
             .header("accept", "application/dns-message")
             .header("content-length", body.len().to_string())
             .body(())
-            .map_err(|e| format!("doh build request: {}", e))?;
+            .map_err(|e| DohFailure::other(format!("doh build request: {}", e)))?;
 
         let mut sender = tokio::time::timeout(timeout, send_req.ready())
             .await
-            .map_err(|_| "doh ready timeout".to_string())?
-            .map_err(|e| format!("doh connection not ready: {}", e))?;
+            .map_err(|_| DohFailure::other("doh ready timeout".to_string()))?
+            .map_err(|e| DohFailure::other(format!("doh connection not ready: {}", e)))?;
 
         let (resp, mut send_body) = sender
             .send_request(req, false)
-            .map_err(|e| format!("doh send request: {}", e))?;
+            .map_err(|e| DohFailure::other(format!("doh send request: {}", e)))?;
         send_body
             .send_data(Bytes::from(body), true)
-            .map_err(|e| format!("doh send body: {}", e))?;
+            .map_err(|e| DohFailure::other(format!("doh send body: {}", e)))?;
 
         let resp = tokio::time::timeout(timeout, resp)
             .await
-            .map_err(|_| "doh response timeout".to_string())?
-            .map_err(|e| format!("doh response: {}", e))?;
+            .map_err(|_| DohFailure::other("doh response timeout".to_string()))?
+            .map_err(|e| DohFailure::other(format!("doh response: {}", e)))?;
         let status = resp.status();
         if status != http::StatusCode::OK {
-            return Err(format!("doh http status {}", status));
+            // 保留 header（Retry-After）后直接返回。不读错误 body 也没关系：drop RecvStream
+            // 只会取消这一条 stream，h2 连接仍可继续多路复用。
+            let retry_after = parse_retry_after(resp.headers());
+            return Err(DohFailure {
+                msg: format!("doh http status {}", status),
+                http_status: Some(status.as_u16()),
+                retry_after,
+            });
         }
         let mut body = resp.into_body();
         let mut out = Vec::new();
@@ -271,14 +515,49 @@ impl DohUpstream {
                     out.extend_from_slice(&chunk);
                     let _ = body.flow_control().release_capacity(chunk.len());
                 }
-                Ok(Some(Err(e))) => return Err(format!("doh body: {}", e)),
+                Ok(Some(Err(e))) => return Err(DohFailure::other(format!("doh body: {}", e))),
                 Ok(None) => break,
-                Err(_) => return Err("doh body timeout".to_string()),
+                Err(_) => return Err(DohFailure::other("doh body timeout".to_string())),
             }
         }
         if out.is_empty() {
-            return Err("doh empty body".to_string());
+            return Err(DohFailure::other("doh empty body".to_string()));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_integer_seconds_is_parsed() {
+        let mut h = http::HeaderMap::new();
+        h.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("2"));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(2)));
+        h.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("bad"));
+        assert_eq!(parse_retry_after(&h), None);
+    }
+
+    #[test]
+    fn cooldown_is_exponential_and_capped() {
+        assert_eq!(cooldown_delay(429, None, 1), Duration::from_secs(1));
+        assert_eq!(cooldown_delay(429, None, 2), Duration::from_secs(2));
+        assert_eq!(cooldown_delay(429, None, 5), Duration::from_secs(16));
+        assert_eq!(cooldown_delay(429, None, 8), Duration::from_secs(30));
+        assert_eq!(
+            cooldown_delay(429, Some(Duration::from_secs(3)), 1),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            cooldown_delay(429, Some(Duration::from_secs(999)), 1),
+            Duration::from_secs(30)
+        );
+        assert_eq!(cooldown_delay(502, None, 1), Duration::from_millis(500));
+        assert_eq!(cooldown_delay(502, None, 2), Duration::from_secs(1));
+        assert_eq!(cooldown_delay(503, None, 8), Duration::from_secs(5));
+        assert_eq!(cooldown_delay(400, None, 1), Duration::from_secs(2));
+        assert_eq!(cooldown_delay(404, None, 8), Duration::from_secs(30));
     }
 }

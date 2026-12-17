@@ -1,12 +1,11 @@
 //! Plugins: cache / hosts / redirect / forward / ipset / ttl / black_hole /
 //! prefer_ipv4 / fallback, plus matchers qname / qtype / client_ip / resp_ip.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dns::*;
@@ -89,12 +88,30 @@ struct CacheEntry {
     used: u64,
 }
 
+/// lazy 后台刷新线程池：并发上限固定，替代「每次缓存过期命中就 spawn 一个线程」。
+pub const LAZY_WORKERS: usize = 8;
+/// 等待队列上限：池满时新刷新直接丢弃（不占线程/内存），下一次过期命中还会再尝试调度。
+pub const LAZY_QUEUE_CAP: usize = 1024;
+
+struct LazyJob {
+    key: Vec<u8>,
+    ctx: QCtx,
+    next: Walker,
+}
+
+#[derive(Default)]
+struct LazyState {
+    queue: VecDeque<LazyJob>,
+    /// 已入队或正在刷新的 cache key；同一个 key 只允许一个后台任务。
+    inflight: HashSet<Vec<u8>>,
+}
+
 pub struct Cache {
     size: usize,
     lazy_ttl: u32,
     inner: Mutex<HashMap<Vec<u8>, CacheEntry>>,
-    lazy_inflight: Mutex<HashSet<Vec<u8>>>,
-    me: std::sync::Weak<Cache>,
+    lazy: Mutex<LazyState>,
+    lazy_cv: Condvar,
 }
 
 fn msg_key(q: &Msg) -> Option<Vec<u8>> {
@@ -124,13 +141,23 @@ fn msg_key(q: &Msg) -> Option<Vec<u8>> {
 impl Cache {
     pub fn new(size: usize, lazy_ttl: u32) -> Arc<Cache> {
         let size = if size == 0 { 1024 } else { size };
-        Arc::new_cyclic(|me| Cache {
+        let cache = Arc::new(Cache {
             size,
             lazy_ttl,
             inner: Mutex::new(HashMap::new()),
-            lazy_inflight: Mutex::new(HashSet::new()),
-            me: me.clone(),
-        })
+            lazy: Mutex::new(LazyState::default()),
+            lazy_cv: Condvar::new(),
+        });
+        if lazy_ttl > 0 {
+            for i in 0..LAZY_WORKERS {
+                let weak = Arc::downgrade(&cache);
+                std::thread::Builder::new()
+                    .name(format!("lazy-{}", i))
+                    .spawn(move || Cache::lazy_worker(weak))
+                    .expect("spawn lazy refresh worker");
+            }
+        }
+        cache
     }
 
     fn get(&self, key: &[u8], now: Instant) -> (Option<Msg>, bool) {
@@ -242,7 +269,7 @@ impl RExec for Cache {
                 refresh_ctx.r = None;
                 refresh_ctx.resp_gen = 0;
                 refresh_ctx.attempts.clear();
-                self.spawn_lazy_update(key.clone(), refresh_ctx, next.clone());
+                self.schedule_lazy_update(key.clone(), refresh_ctx, next.clone());
             }
         }
 
@@ -257,62 +284,95 @@ impl RExec for Cache {
 }
 
 impl Cache {
-    fn spawn_lazy_update(&self, key: Vec<u8>, mut ctx: QCtx, next: Walker) {
-        {
-            let mut inflight = self.lazy_inflight.lock().unwrap();
-            if !inflight.insert(key.clone()) {
-                return; // already updating
+    /// 只把刷新任务放进有界队列；队列满时放弃本次后台刷新（客户端旧值已返回），
+    /// 不创建线程。inflight 把同一 cache key 的并发命中合并成一次刷新。
+    fn schedule_lazy_update(&self, key: Vec<u8>, ctx: QCtx, next: Walker) {
+        let mut st = match self.lazy.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if !st.inflight.insert(key.clone()) {
+            return; // already queued or updating
+        }
+        if st.queue.len() >= LAZY_QUEUE_CAP {
+            st.inflight.remove(&key); // 允许下一次命中再尝试
+            return;
+        }
+        st.queue.push_back(LazyJob { key, ctx, next });
+        self.lazy_cv.notify_one();
+    }
+
+    fn lazy_worker(weak: Weak<Cache>) {
+        loop {
+            let cache = match weak.upgrade() {
+                Some(c) => c,
+                None => return,
+            };
+            let job = {
+                let mut st = match cache.lazy.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if st.queue.is_empty() {
+                    // 最多等 500ms 就释放 Arc 再检查 Cache 是否已销毁，避免退出时残留线程。
+                    match cache.lazy_cv.wait_timeout(st, Duration::from_millis(500)) {
+                        Ok((ng, _)) => st = ng,
+                        Err(_) => return,
+                    }
+                }
+                st.queue.pop_front()
+            };
+            if let Some(job) = job {
+                let key = job.key.clone();
+                cache.run_lazy_update(job.key, job.ctx, job.next);
+                if let Ok(mut st) = cache.lazy.lock() {
+                    st.inflight.remove(&key);
+                }
             }
         }
-        let this = match self.me.upgrade() {
-            Some(a) => a,
-            None => {
-                self.lazy_inflight.lock().unwrap().remove(&key);
-                return;
-            }
-        };
-        std::thread::spawn(move || {
-            ctx.deadline = Instant::now() + Duration::from_secs(5);
-            let qname = ctx
-                .q
-                .question
-                .first()
-                .map(|x| x.name.clone())
-                .unwrap_or_default();
-            if crate::log::enabled(crate::log::LV_DEBUG) {
-                crate::log::debug(format!("start lazy cache update for {}", qname));
-            }
-            let gen_before = ctx.resp_gen;
-            let r = next.exec_next(&mut ctx);
-            match (&r, &ctx.r) {
-                // 只有这次刷新真的产生了新响应才写回；否则不能动旧条目（否则会把寿命续上）
-                (Ok(()), Some(resp)) if ctx.resp_gen != gen_before => {
-                    this.save(&key, resp);
-                    if crate::log::enabled(crate::log::LV_DEBUG) {
-                        crate::log::debug(format!("lazy cache updated for {}", qname));
-                    }
+    }
+
+    fn run_lazy_update(&self, key: Vec<u8>, mut ctx: QCtx, next: Walker) {
+        ctx.deadline = Instant::now() + Duration::from_secs(5);
+        let qname = ctx
+            .q
+            .question
+            .first()
+            .map(|x| x.name.clone())
+            .unwrap_or_default();
+        let qname_log = crate::log::escape_field(&qname);
+        if crate::log::enabled(crate::log::LV_DEBUG) {
+            crate::log::debug(format!("start lazy cache update for {}", qname_log));
+        }
+        let gen_before = ctx.resp_gen;
+        let r = next.exec_next(&mut ctx);
+        match (&r, &ctx.r) {
+            // 只有这次刷新真的产生了新响应才写回；否则不能动旧条目（否则会把寿命续上）
+            (Ok(()), Some(resp)) if ctx.resp_gen != gen_before => {
+                self.save(&key, resp);
+                if crate::log::enabled(crate::log::LV_DEBUG) {
+                    crate::log::debug(format!("lazy cache updated for {}", qname_log));
                 }
-                (Ok(()), _) => {
-                    if crate::log::enabled(crate::log::LV_DEBUG) {
-                        crate::log::debug(format!(
-                            "lazy update produced no new response for {}, keep stale entry",
-                            qname
-                        ));
-                    }
-                }
-                (Err(e), _) => {
-                    // 对齐 Go 版的 "failed to update lazy cache" 可观测性
-                    if crate::log::enabled(crate::log::LV_DEBUG) {
-                        crate::log::debug(format!(
-                            "cache failed to update lazy cache for {}: {}",
-                            qname, e
-                        ));
-                    }
-                }
-                _ => {}
             }
-            this.lazy_inflight.lock().unwrap().remove(&key);
-        });
+            (Ok(()), _) => {
+                if crate::log::enabled(crate::log::LV_DEBUG) {
+                    crate::log::debug(format!(
+                        "lazy update produced no new response for {}, keep stale entry",
+                        qname_log
+                    ));
+                }
+            }
+            (Err(e), _) => {
+                // 对齐 Go 版的 "failed to update lazy cache" 可观测性
+                if crate::log::enabled(crate::log::LV_DEBUG) {
+                    crate::log::debug(format!(
+                        "cache failed to update lazy cache for {}: {}",
+                        qname_log, e
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -784,10 +844,11 @@ impl Forward {
         // （否则一个快速吐 SERVFAIL 的上游会让另外两个还没回话的上游被误判）
         let mut bad_seen = vec![false; n];
         let mut bad_distinct = 0usize;
-        // 硬失败（连接拒绝/重置）去重统计：这类错误再重发也没用，全员失败就该立刻返回，
-        // 而不是傻等到 5s 预算耗尽（原版 mosdns 也是收满 concurrent 个结果就返回）。
-        let mut err_seen = vec![false; n];
-        let mut err_distinct = 0usize;
+        // 已经给出终态（坏 rcode 或 Err）的上游下标：后续波次不再向它重发。
+        // 硬失败（连接拒绝/重置/超时错误返回）与坏 rcode 一样都算终态；全员终态立即返回，
+        // 不傻等到 5s 预算耗尽（原版 mosdns 也是收满 concurrent 个结果就返回）。
+        let mut terminal = vec![false; n];
+        let mut terminal_distinct = 0usize;
         let mut waves = 0usize;
         let mut next_wave = Instant::now();
 
@@ -795,6 +856,11 @@ impl Forward {
             // 每 500ms 再派发一轮（对齐 smartdns 的短切片重试）
             if waves < MAX_WAVES && Instant::now() >= next_wave {
                 for &i in &picked {
+                    // 已经明确回过坏 rcode / Err 的上游不参与后续波次：重发只对
+                    // 「还没给出终态、可能只是超时丢包」的上游有意义。
+                    if terminal[i] {
+                        continue;
+                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         break;
@@ -856,7 +922,7 @@ impl Forward {
                             "upstream {} returned rcode {} for {}, waiting next upstream",
                             name,
                             m.rcode(),
-                            qname
+                            crate::log::escape_field(&qname)
                         ));
                     }
                     if dbg {
@@ -868,6 +934,12 @@ impl Forward {
                         ));
                     }
                     errs.push(format!("{}: bad rcode {}", name, m.rcode()));
+                    if let Some(t) = terminal.get_mut(_idx) {
+                        if !*t {
+                            *t = true;
+                            terminal_distinct += 1;
+                        }
+                    }
                     if let Some(flag) = bad_seen.get_mut(_idx) {
                         if !*flag {
                             *flag = true;
@@ -887,6 +959,13 @@ impl Forward {
                         return Ok(m);
                     }
                     bad = Some((m, name));
+                    if terminal_distinct >= take {
+                        // 坏 rcode + Err 混合，但所有被选中的不同上游都已给出终态：
+                        // 没有可等的上游了，立即用最后收到的坏响应兜底。
+                        let (bm, bn) = bad.take().unwrap();
+                        info.winner = bn;
+                        return Ok(bm);
+                    }
                 }
                 Ok((Err(e), name, _idx)) => {
                     if dbg {
@@ -898,18 +977,22 @@ impl Forward {
                         ));
                     }
                     errs.push(format!("{}: {}", name, e));
-                    if let Some(f) = err_seen.get_mut(_idx) {
-                        if !*f {
-                            *f = true;
-                            err_distinct += 1;
+                    if let Some(t) = terminal.get_mut(_idx) {
+                        if !*t {
+                            *t = true;
+                            terminal_distinct += 1;
                         }
                     }
-                    if err_distinct >= take && bad.is_none() {
-                        // 被选中的上游全部硬失败，没有等待的价值
+                    if terminal_distinct >= take {
+                        // 被选中的不同上游都已给出终态（错误或坏 rcode），没有等待价值。
+                        if let Some((bm, bn)) = bad.take() {
+                            info.winner = bn;
+                            return Ok(bm);
+                        }
                         if dbg {
                             info.attempts.push(format!(
-                                "{} 个不同上游都硬失败，立即返回（不空等预算）",
-                                err_distinct
+                                "{} 个不同上游都失败，立即返回（不空等预算）",
+                                terminal_distinct
                             ));
                         }
                         return Err(format!("all upstreams failed: {:?}", errs));
@@ -1468,4 +1551,165 @@ impl Matcher for RespIpMatcher {
 
 pub fn log_query_err(tag: &str, e: &str) {
     log::warn(format!("[{}] {}", tag, e));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// 测试用最小 TCP DNS 服务器：按 rcode 回复，可配置每条响应的延迟。
+    struct FakeDnsServer {
+        addr: SocketAddr,
+        requests: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        accept_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeDnsServer {
+        fn start(rcode: u16, delay: Duration) -> FakeDnsServer {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let reqs = requests.clone();
+            let st = stop.clone();
+            let accept_thread = std::thread::spawn(move || {
+                while !st.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let reqs = reqs.clone();
+                            let st = st.clone();
+                            std::thread::spawn(move || {
+                                Self::handle(stream, rcode, delay, reqs, st)
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            FakeDnsServer {
+                addr,
+                requests,
+                stop,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        fn handle(
+            mut stream: TcpStream,
+            rcode: u16,
+            delay: Duration,
+            requests: Arc<AtomicUsize>,
+            stop: Arc<AtomicBool>,
+        ) {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let mut len_buf = [0u8; 2];
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                match stream.read_exact(&mut len_buf) {
+                    Ok(()) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        continue
+                    }
+                    Err(_) => break,
+                }
+                let len = u16::from_be_bytes(len_buf) as usize;
+                let mut buf = vec![0u8; len];
+                if stream.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                let req = match Msg::parse(&buf) {
+                    Ok(q) => q,
+                    Err(_) => break,
+                };
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let resp = req.set_reply(rcode);
+                let bytes = resp.pack();
+                if stream
+                    .write_all(&(bytes.len() as u16).to_be_bytes())
+                    .is_err()
+                {
+                    break;
+                }
+                if stream.write_all(&bytes).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                requests.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Drop for FakeDnsServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.accept_thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn tcp_slot(addr: SocketAddr) -> UpstreamSlot {
+        UpstreamSlot {
+            up: Upstream::Tcp {
+                addr,
+                idle: Duration::from_secs(10),
+                pool: Arc::new(Mutex::new(Vec::new())),
+            },
+        }
+    }
+
+    /// 回归：A 立即回 SERVFAIL 后，后续 500ms 波次不得再向 A 重发；只重发仍未响应的 B。
+    #[test]
+    fn bad_rcode_upstream_not_reissued_in_later_waves() {
+        let fast = FakeDnsServer::start(RCODE_SERVFAIL, Duration::ZERO);
+        let slow = FakeDnsServer::start(RCODE_SERVFAIL, Duration::from_millis(700));
+        let fwd = Forward {
+            upstreams: vec![tcp_slot(fast.addr), tcp_slot(slow.addr)],
+            concurrent: 2,
+        };
+        let mut q = Msg::new();
+        q.id = 0x1234;
+        q.flags = FLAG_RD;
+        q.question.push(Question {
+            name: "example.test.".to_string(),
+            qtype: TYPE_A,
+            qclass: CLASS_IN,
+        });
+        let mut info = ForwardInfo::default();
+        let t0 = Instant::now();
+        let r = fwd.exchange(&q, Duration::from_secs(3), &mut info);
+        assert!(r.is_ok(), "unexpected error: {:?}", r.err());
+        assert_eq!(r.unwrap().rcode(), RCODE_SERVFAIL);
+        assert_eq!(
+            fast.requests.load(Ordering::SeqCst),
+            1,
+            "fast upstream already answered bad rcode; it must not get a second request"
+        );
+        let bad_attempts = info
+            .attempts
+            .iter()
+            .filter(|a| a.contains("bad rcode="))
+            .count();
+        assert_eq!(bad_attempts, 2, "exactly one terminal answer from each upstream");
+        assert!(
+            t0.elapsed() < Duration::from_millis(1400),
+            "mixed terminal answers should return as soon as all distinct upstreams answered"
+        );
+    }
 }

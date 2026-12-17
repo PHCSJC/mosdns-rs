@@ -663,6 +663,8 @@ fn log_query(ctx: &QCtx, resp: &Msg, proto: &str, wire_len: usize, ms: f64, err:
         .first()
         .map(|x| (x.name.as_str(), x.qtype))
         .unwrap_or((".", 0));
+    // qname 来自网络，可能含裸空格/控制字符/非 UTF-8 字节：写日志与失败样本前统一转义。
+    let qname_log = log::escape_field(qname);
     // C：补充 ttl / rb（响应字节）/ tries（派发轮次）/ edns 等级
     let ttl = resp
         .answer
@@ -680,7 +682,7 @@ fn log_query(ctx: &QCtx, resp: &Msg, proto: &str, wire_len: usize, ms: f64, err:
         ctx.client
             .map(|c| c.to_string())
             .unwrap_or_else(|| "-".to_string()),
-        qname,
+        qname_log,
         qtype,
         rcode,
         ans,
@@ -716,7 +718,7 @@ fn log_query(ctx: &QCtx, resp: &Msg, proto: &str, wire_len: usize, ms: f64, err:
             ctx.client
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "-".to_string()),
-            qname,
+            qname_log,
             qtype,
             rcode,
             ans,
@@ -756,12 +758,14 @@ fn handle_udp(sock: Arc<UdpSocket>, data: Vec<u8>, peer: SocketAddr, entry: Arc<
         (true, Some(r)) => r,
         (true, None) => q.set_reply(RCODE_REFUSED),
         (false, _) => {
+            let bad_qname = q
+                .question
+                .first()
+                .map(|x| x.name.clone())
+                .unwrap_or_default();
             log::warn(format!(
                 "entry error for {}: {}",
-                q.question
-                    .first()
-                    .map(|x| x.name.clone())
-                    .unwrap_or_default(),
+                log::escape_field(&bad_qname),
                 err.err().unwrap_or_default()
             ));
             q.set_reply(RCODE_SERVFAIL)

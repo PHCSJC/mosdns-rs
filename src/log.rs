@@ -102,6 +102,36 @@ pub fn enabled(lv: u8) -> bool {
     }
 }
 
+/// 把来自网络、可能含任意字节的字段（qname 等）转义成单行 ASCII 安全文本。
+///
+/// - 普通可见 ASCII（0x21..=0x7e，反斜线除外）原样返回且零分配（Cow::Borrowed）；
+/// - 反斜线写成 `\\`；
+/// - 空格/控制字符/非 ASCII 字节写成 RFC 1035 风格的 `\DDD`（三位十进制）。
+///   例如裸空格 → `\032`，0x06 → `\006`，U+FFFD 的 UTF-8 三字节 → `\239\191\189`。
+/// 这样 qname 不可能在日志里注入空格、换行或终端控制序列，也不会破坏 key=value 分列。
+pub fn escape_field(s: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if s.bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && b != b'\\')
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for &b in s.as_bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            0x21..=0x7e => out.push(b as char),
+            _ => {
+                out.push('\\');
+                out.push((b'0' + b / 100) as char);
+                out.push((b'0' + (b / 10) % 10) as char);
+                out.push((b'0' + b % 10) as char);
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 pub fn now_ms_str() -> String {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -201,4 +231,43 @@ pub fn warn(msg: impl AsRef<str>) {
 }
 pub fn error(msg: impl AsRef<str>) {
     write_level(LV_ERROR, "ERROR", msg.as_ref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn normal_ascii_qname_is_borrowed_unchanged() {
+        let s = "www.example.com.";
+        assert!(matches!(escape_field(s), Cow::Borrowed(_)));
+        assert_eq!(escape_field(s), s);
+    }
+
+    #[test]
+    fn raw_binary_qname_is_escaped_to_single_safe_token() {
+        // 生产 2.1 实际出现的字节：裸空格 + 0x06 + U+FFFD(EF BF BD) + 0x01
+        let raw = "b._dns-sd._udp. \u{0006}\u{fffd}\u{0001}.";
+        let got = escape_field(raw);
+        assert_eq!(
+            got,
+            "b._dns-sd._udp.\\032\\006\\239\\191\\189\\001."
+        );
+        assert!(!got.contains(' '));
+        assert!(!got.chars().any(|c| c.is_control() || !c.is_ascii()));
+        // 转义后能按空白重新切成原来的 key=value 字段形态
+        let line = format!("qname={} type=12", got);
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(fields.len(), 2);
+        assert!(fields[0].starts_with("qname=b._dns-sd._udp.\\032"));
+    }
+
+    #[test]
+    fn newlines_tabs_backslash_and_delete_are_neutralized() {
+        let raw = "a\nb\rc\td\\e\u{007f}";
+        let got = escape_field(raw);
+        assert_eq!(got, "a\\010b\\013c\\009d\\\\e\\127");
+        assert!(!got.contains('\n') && !got.contains('\r') && !got.contains('\t') && !got.contains('\u{007f}'));
+    }
 }
