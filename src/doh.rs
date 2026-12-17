@@ -256,12 +256,18 @@ impl DohUpstream {
         (b.level, delay, !active)
     }
 
-    /// 收到完整 HTTP 200 即证明服务可用：清零连续 5xx 计数与退避等级。
+    /// 收到完整 HTTP 200 即证明服务可用：清零连续 5xx 计数。
+    /// 退避等级只有在「当前没有生效中的冷却」时才清零：并发在途的某个成功响应
+    /// 不能把另一个请求刚触发的 429/5xx 冷却提前取消，否则同波突发里会不断重新开闸。
     fn note_success(&self) {
+        let now = Instant::now();
         if let Ok(mut b) = self.backoff.lock() {
-            b.level = 0;
-            b.until = None;
-            b.reason.clear();
+            let cooling = b.until.map(|u| u > now).unwrap_or(false);
+            if !cooling {
+                b.level = 0;
+                b.until = None;
+                b.reason.clear();
+            }
         }
         if let Ok(mut g) = self.five_xx.lock() {
             *g = (usize::MAX, 0);
@@ -538,6 +544,41 @@ mod tests {
         assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(2)));
         h.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("bad"));
         assert_eq!(parse_retry_after(&h), None);
+    }
+
+    #[test]
+    fn inflight_success_does_not_cancel_active_backoff() {
+        let u = DohUpstream::new(
+            "127.0.0.1",
+            443,
+            "/dns-query",
+            None,
+            true,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let (level, delay, new_episode) = u.note_app_failure(429, None, "test 429");
+        assert_eq!(level, 1);
+        assert_eq!(delay, Duration::from_secs(1));
+        assert!(new_episode);
+        // 并发在途的另一条流成功返回 200：不能把正在生效的冷却清掉。
+        u.note_success();
+        {
+            let b = u.backoff.lock().unwrap();
+            assert_eq!(b.level, 1);
+            assert!(b.until.unwrap() > Instant::now());
+        }
+        // 冷却已过期且此时不再冷却，成功响应才清零等级。
+        {
+            let mut b = u.backoff.lock().unwrap();
+            b.until = Some(Instant::now() - Duration::from_millis(1));
+        }
+        u.note_success();
+        {
+            let b = u.backoff.lock().unwrap();
+            assert_eq!(b.level, 0);
+            assert!(b.until.is_none());
+        }
     }
 
     #[test]
