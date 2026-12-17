@@ -844,11 +844,14 @@ impl Forward {
         // （否则一个快速吐 SERVFAIL 的上游会让另外两个还没回话的上游被误判）
         let mut bad_seen = vec![false; n];
         let mut bad_distinct = 0usize;
-        // 已经给出终态（坏 rcode 或 Err）的上游下标：后续波次不再向它重发。
-        // 硬失败（连接拒绝/重置/超时错误返回）与坏 rcode 一样都算终态；全员终态立即返回，
-        // 不傻等到 5s 预算耗尽（原版 mosdns 也是收满 concurrent 个结果就返回）。
-        let mut terminal = vec![false; n];
-        let mut terminal_distinct = 0usize;
+        // 只对「已明确回过坏 rcode」的上游停止后续波次重发。
+        // Err/超时（如 DoQ 连接丢失、读超时）不在跳过范围内：它们可能是暂时故障或丢包，
+        // 保留原设计的 500ms 分片重试以恢复；若把 Err 也永久跳过，会在 DoH 冷却 +
+        // DoQ 短暂断连时过早退化/放大单个坏 rcode 响应的权重。
+        let mut bad_done = vec![false; n];
+        // Err 仍按不同上游去重：选中上游全部 Err 且没有任何坏 rcode 时立即返回。
+        let mut err_seen = vec![false; n];
+        let mut err_distinct = 0usize;
         let mut waves = 0usize;
         let mut next_wave = Instant::now();
 
@@ -856,9 +859,8 @@ impl Forward {
             // 每 500ms 再派发一轮（对齐 smartdns 的短切片重试）
             if waves < MAX_WAVES && Instant::now() >= next_wave {
                 for &i in &picked {
-                    // 已经明确回过坏 rcode / Err 的上游不参与后续波次：重发只对
-                    // 「还没给出终态、可能只是超时丢包」的上游有意义。
-                    if terminal[i] {
+                    // 仅跳过已明确回过坏 rcode 的上游；Err/超时的上游仍按原逻辑重发。
+                    if bad_done[i] {
                         continue;
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -934,11 +936,8 @@ impl Forward {
                         ));
                     }
                     errs.push(format!("{}: bad rcode {}", name, m.rcode()));
-                    if let Some(t) = terminal.get_mut(_idx) {
-                        if !*t {
-                            *t = true;
-                            terminal_distinct += 1;
-                        }
+                    if let Some(d) = bad_done.get_mut(_idx) {
+                        *d = true;
                     }
                     if let Some(flag) = bad_seen.get_mut(_idx) {
                         if !*flag {
@@ -959,13 +958,6 @@ impl Forward {
                         return Ok(m);
                     }
                     bad = Some((m, name));
-                    if terminal_distinct >= take {
-                        // 坏 rcode + Err 混合，但所有被选中的不同上游都已给出终态：
-                        // 没有可等的上游了，立即用最后收到的坏响应兜底。
-                        let (bm, bn) = bad.take().unwrap();
-                        info.winner = bn;
-                        return Ok(bm);
-                    }
                 }
                 Ok((Err(e), name, _idx)) => {
                     if dbg {
@@ -977,22 +969,20 @@ impl Forward {
                         ));
                     }
                     errs.push(format!("{}: {}", name, e));
-                    if let Some(t) = terminal.get_mut(_idx) {
-                        if !*t {
-                            *t = true;
-                            terminal_distinct += 1;
+                    if let Some(f) = err_seen.get_mut(_idx) {
+                        if !*f {
+                            *f = true;
+                            err_distinct += 1;
                         }
                     }
-                    if terminal_distinct >= take {
-                        // 被选中的不同上游都已给出终态（错误或坏 rcode），没有等待价值。
-                        if let Some((bm, bn)) = bad.take() {
-                            info.winner = bn;
-                            return Ok(bm);
-                        }
+                    if err_distinct >= take && bad.is_none() {
+                        // 被选中的上游全部 Err 且没有坏 rcode 可兜底：立即返回。
+                        // 若同时存在坏 rcode（混合情形），保持原语义：Err 上游仍可重试恢复，
+                        // 等到有好结果或总预算结束再用最后的坏响应兜底。
                         if dbg {
                             info.attempts.push(format!(
                                 "{} 个不同上游都失败，立即返回（不空等预算）",
-                                terminal_distinct
+                                err_distinct
                             ));
                         }
                         return Err(format!("all upstreams failed: {:?}", errs));
@@ -1569,6 +1559,15 @@ mod tests {
 
     impl FakeDnsServer {
         fn start(rcode: u16, delay: Duration) -> FakeDnsServer {
+            Self::start_mode(rcode, delay, false)
+        }
+
+        /// 第一次收到的请求不回包直接断开（模拟 DoQ/TCP 短暂 Err），之后的请求正常回 NOERROR。
+        fn start_flaky_first() -> FakeDnsServer {
+            Self::start_mode(RCODE_NOERROR, Duration::ZERO, true)
+        }
+
+        fn start_mode(rcode: u16, delay: Duration, flaky_first: bool) -> FakeDnsServer {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1583,7 +1582,7 @@ mod tests {
                             let reqs = reqs.clone();
                             let st = st.clone();
                             std::thread::spawn(move || {
-                                Self::handle(stream, rcode, delay, reqs, st)
+                                Self::handle(stream, rcode, delay, flaky_first, reqs, st)
                             });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1605,6 +1604,7 @@ mod tests {
             mut stream: TcpStream,
             rcode: u16,
             delay: Duration,
+            flaky_first: bool,
             requests: Arc<AtomicUsize>,
             stop: Arc<AtomicBool>,
         ) {
@@ -1635,6 +1635,11 @@ mod tests {
                     Ok(q) => q,
                     Err(_) => break,
                 };
+                let ordinal = requests.fetch_add(1, Ordering::SeqCst);
+                if flaky_first && ordinal == 0 {
+                    // 不回包直接关闭：客户端读到 EOF，本次上游尝试返回 Err。
+                    break;
+                }
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
@@ -1650,7 +1655,6 @@ mod tests {
                     break;
                 }
                 let _ = stream.flush();
-                requests.fetch_add(1, Ordering::SeqCst);
             }
         }
     }
@@ -1709,7 +1713,46 @@ mod tests {
         assert_eq!(bad_attempts, 2, "exactly one terminal answer from each upstream");
         assert!(
             t0.elapsed() < Duration::from_millis(1400),
-            "mixed terminal answers should return as soon as all distinct upstreams answered"
+            "all-bad-rcode fast fail should return as soon as both distinct upstreams answered"
+        );
+    }
+
+    /// 回归（canary 压测发现）：Err 不是坏 rcode，不能被加入「不再重发」名单。
+    /// A 首次请求被断开(Err)，B 慢回 SERVFAIL；500ms 波次必须重试 A 并拿到 NOERROR，
+    /// 而不是把 A 当终态、最终退回 B 的 SERVFAIL。
+    #[test]
+    fn error_upstream_is_retried_and_can_recover_in_later_wave() {
+        let flaky = FakeDnsServer::start_flaky_first();
+        let slow_bad = FakeDnsServer::start(RCODE_SERVFAIL, Duration::from_millis(700));
+        let fwd = Forward {
+            upstreams: vec![tcp_slot(flaky.addr), tcp_slot(slow_bad.addr)],
+            concurrent: 2,
+        };
+        let mut q = Msg::new();
+        q.id = 0x5678;
+        q.flags = FLAG_RD;
+        q.question.push(Question {
+            name: "example.test.".to_string(),
+            qtype: TYPE_A,
+            qclass: CLASS_IN,
+        });
+        let mut info = ForwardInfo::default();
+        let t0 = Instant::now();
+        let r = fwd.exchange(&q, Duration::from_millis(1300), &mut info);
+        assert!(r.is_ok(), "unexpected error: {:?}", r.err());
+        assert_eq!(
+            r.unwrap().rcode(),
+            RCODE_NOERROR,
+            "retry of the transiently failed upstream should recover a good answer"
+        );
+        assert_eq!(
+            flaky.requests.load(Ordering::SeqCst),
+            2,
+            "the Err upstream must be retried in the next 500ms wave (once failed, once recovered)"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(1200),
+            "recovery should arrive on the 500ms wave, before the 1300ms budget ends"
         );
     }
 }
