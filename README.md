@@ -21,6 +21,9 @@ config.yaml (mosdns v5 格式) ──► mosdns-rs ──► udp / tcp / tls / h
 - **DoH 限流降载（v1.1.4）**：HTTP 429/5xx 是应用层响应，不清共享 h2 连接；429 按 `Retry-After`、5xx 指数退避；单上游最多 8 个在途 DoH 请求
 - **有界 lazy 刷新池（v1.1.4）**：8 个固定后台线程 + 1024 容量队列，不再每次过期命中新建线程
 - **日志字段转义（v1.1.4）**：qname 中的空格/控制字符/非 ASCII 字节输出为 `\DDD`，每条查询日志始终是单行 ASCII key=value
+- **forward 单飞（v1.1.7）**：同一查询对同一上游最多一份在途请求；首次回复>500ms的慢上游不再被后续波次重复派发；Err 返回后仍可在下一波重试，坏 rcode 仍不再重发
+- **DoH 进一步降载（v1.1.7）**：默认每上游在途上限 8→4，可用 `max_inflight` 配置；成功需连续健康10秒才清零退避等级；新退避日志附带累计计数
+- **轻量观测（v1.1.7）**：`forward dedup:` 记录被抑制的在途重复；lazy 队列满首次/每100次丢弃打点；DoH 累计 ok/429/5xx/other/transportErr/cooldownSkips/episodes
 - **配置自检**：`--check` 只构建插件链不监听端口，适合在重启前验证改动
 - **低占用**：稳态 2000 qps 约 0.5 核 / 8–10 MB RSS
 
@@ -44,6 +47,7 @@ config.yaml (mosdns v5 格式) ──► mosdns-rs ──► udp / tcp / tls / h
 | `enable_http3` | DoH 走 HTTP/3 |
 | `insecure_skip_verify` | 跳过证书/主机名校验（自签证书场景，会打 WARN） |
 | `idle_timeout` | 长连接空闲上限（秒）。TCP/DoT 默认 10s，DoH/DoH3/DoQ 默认 30s |
+| `max_inflight` | v1.1.7：DoH 每上游在途请求上限，范围1..=64；缺省4。只对 `https://`/`h2://` 生效 |
 
 ## 快速开始
 
@@ -178,13 +182,14 @@ debug 查询行中的 `qname` 为日志安全转义形式：普通可见 ASCII �
 UDP 服务端是线程池 + 弹性溢出线程 —— worker 忙超过 10 ms（说明卡在回源）就让新包走一次性线程，
 避免回源阻塞造成队头堵塞。异步只用在 HTTP/2、HTTP/3 与 QUIC 客户端内部。
 
-**上游重试**：单条查询总预算 5 s；每 500 ms 再向选中的上游派发一轮（最多 4 轮）。
-只有明确回过坏 rcode（非 NOERROR/NXDOMAIN，如 SERVFAIL）的上游在本轮查询内不再重发；Err/超时（连接丢失、读超时等）仍按原设计重试，可能在下一次波次恢复。只要出现 `NOERROR` / `NXDOMAIN` 立即采用；全部不同上游都是坏 rcode 时取最后一个兜底；Err 与坏 rcode 混合时保持原语义：Err 上游继续重试，直到有好结果或预算结束再用最后的坏响应兜底。
+**上游重试**：单条查询总预算 5 s；每 500 ms 检查一轮（最多 4 轮），只向尚未回坏 rcode 且当前没有在途请求的上游派发。
+v1.1.7 **单飞**：`inflight[i]` 在该上游 Ok/Err 返回前为 true，期间的新波次不再重复派发——首次回复>500ms的慢上游（如 `jddebug` 约1–2s才回 SERVFAIL）每查询只收到1份，而不会被0/500/1000ms三波各发一份。收到 Err 立即清 inflight，下一500ms波次仍可重试恢复；收到坏 rcode 仍永久标 `bad_done`。只要出现 `NOERROR` / `NXDOMAIN` 立即采用；全部不同上游都是坏 rcode 时取最后一个兜底；Err 与坏 rcode 混合时保持原语义：Err 上游继续重试，直到有好结果或预算结束再用最后的坏响应兜底。被抑制的重复会汇总成 `DEBUG forward dedup: waves=… dispatches=… skipped_inflight=… skipped_bad=… winner=…`。
 
-**DoH 降载（v1.1.4）**：每个 DoH 上游最多 8 个在途请求（`DOH_MAX_INFLIGHT`）。
+**DoH 降载（v1.1.4 起，v1.1.7 加强）**：默认每个 DoH 上游最多 **4** 个在途请求（`DOH_MAX_INFLIGHT=4`，可在该 upstream 下用 `max_inflight: 2..64` 覆盖；v1.1.6及以前固定8）。
 HTTP 429/5xx/其它非 200 是完整收到的应用层响应：**不清空共享 h2 连接缓存**，不立即重试；
 429 优先按 `Retry-After`（缺省 1 s），5xx 从 500 ms、其它 4xx 从 2 s 起按连续失败轮次指数退避（上限分别 30 s / 5 s / 30 s）。
-冷却期内快速返回错误，让 forward 同批其它上游先答；冷却生效期间并发在途请求即使有成功响应也不会提前解除冷却，只有冷却结束且不再处于冷却时的成功响应才把退避等级清零。只有 TCP/TLS/h2/读 body 等传输层错误才失效缓存，并只失效实际出错的那条连接（按连接 id + 目标地址匹配），随后重试一次。
+冷却期内快速返回错误，让 forward 同批其它上游先答；冷却生效期间并发在途请求即使有成功响应也不会提前解除冷却。**v1.1.7 健康观察期**：距最后一次应用层失败必须已过 `HEALTHY_RESET_AFTER_SECS=10s` 且当前无冷却，HTTP200 才把 level 清零；之前的成功不会清零，所以间歇性429会真正升级 level1→2→…（冷却1s→2s→4s…，429封顶30s、5xx封顶5s）。只有 TCP/TLS/h2/读 body 等传输层错误才失效缓存，并只失效实际出错的那条连接（按连接 id + 目标地址匹配），随后重试一次。
+新退避轮次日志：`doh backoff <ms> (level N) after <status> on <ip>; ok=… http429=… http5xx=… httpOther=… transportErr=… cooldownSkips=… episodes=…`。计数为该 upstream 进程生命周期累计；`cooldownSkips` 是冷却期被直接快速拒绝的调用次数（含 forward 各波重试）。`doh <ip> 连续2次5xx` 改为仅当 `AddrPicker::mark_bad` 真正推进当前地址时记 `已切换下一个地址`，并发晚到的同地址5xx不会再重复喊“换地址”。
 
 **失败处理**：不设 60 s 断路器；上游失败就失败，其它上游照常答。WARN 失败日志按「上游名 60 s 一条」限频。
 
@@ -194,10 +199,12 @@ HTTP 429/5xx/其它非 200 是完整收到的应用层响应：**不清空共享
 **缓存**：LRU + 可选 lazy 窗口。lazy 命中返回陈旧值并把 TTL 改写为 5 s，
 同时后台异步刷新，避免客户端长期缓存过期数据。
 v1.1.4 起刷新由 `cache` 插件内固定 `LAZY_WORKERS = 8` 个线程（`lazy-0..7`）执行，等待队列 `LAZY_QUEUE_CAP = 1024`；同一缓存键在排队/刷新期间只保留一个任务（`inflight`），队列满时丢弃本次后台刷新（旧值已返回，下次命中再试），不会创建额外线程。
+v1.1.7 队列满时累计 `lazy_dropped` 并更新历史最高水位 `lazy_max_queue`；首次丢弃与之后每100次输出 `DEBUG lazy refresh queue full: dropped N refresh(es) total (cap=1024, max_queue_depth=…)`。正常未满时不增加日志。
 
 ## 版本历史（1.1.x）
 
-- **1.1.6**（当前线上目标版本）：canary 压测发现 1.1.4/1.1.5 把「跳过重发」扩到了 Err 上游并过早返回混合结果，会在 DoH 冷却 + DoQ 短暂断连时把单个 tcp 坏 rcode 直接透成 SERVFAIL；现收窄为**仅跳过已回坏 rcode 的上游**，Err/超时恢复语义与 v1.1.3 一致，并新增回归单测。其余修复同 1.1.4/1.1.5。
+- **1.1.7**（当前版本）：针对隔夜复盘——forward 单飞，同查询同上游在途期间不再被500ms波次重复派发（Err/坏rcode语义保持1.1.6）；DoH默认在途上限8→4并支持upstream `max_inflight`，退避等级需10秒健康观察期才清零；新增forward dedup/lazy丢弃/DoH累计计数观测；坏地址切换日志仅真实切换时输出。
+- **1.1.6**：canary 压测发现 1.1.4/1.1.5 把「跳过重发」扩到了 Err 上游并过早返回混合结果，会在 DoH 冷却 + DoQ 短暂断连时把单个 tcp 坏 rcode 直接透成 SERVFAIL；现收窄为**仅跳过已回坏 rcode 的上游**，Err/超时恢复语义与 v1.1.3 一致，并新增回归单测。其余修复同 1.1.4/1.1.5。
 - **1.1.5**：修正 DoH 退避状态在并发突发中的竞态：冷却生效期间，另一条在途请求的成功响应不再提前清掉冷却/退避等级（压测中曾出现同波 429 反复重新开闸）；其余同 1.1.4。（仅 canary 验证过，未正式上线，由 1.1.6 取代。）
 - **1.1.4**：DoH 429/5xx 不清共享 h2 连接 + `Retry-After`/指数退避 + 每上游 8 并发上限；lazy 刷新改有界线程池；faildump 保留期改按小时时间触发；qname 日志/失败样本字段转义；forward 后续波次跳过已回坏 rcode 的上游；GitHub Actions 双架构发布。
 - **1.1.3**：修复 lazy 刷新被旧响应短路。

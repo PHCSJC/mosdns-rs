@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -112,6 +112,9 @@ pub struct Cache {
     inner: Mutex<HashMap<Vec<u8>, CacheEntry>>,
     lazy: Mutex<LazyState>,
     lazy_cv: Condvar,
+    /// v1.1.7 轻量观测：队列满丢弃的刷新总数 / 队列历史最高水位（不增加热路径日志，只在丢弃时打点）。
+    lazy_dropped: AtomicU64,
+    lazy_max_queue: AtomicUsize,
 }
 
 fn msg_key(q: &Msg) -> Option<Vec<u8>> {
@@ -147,6 +150,8 @@ impl Cache {
             inner: Mutex::new(HashMap::new()),
             lazy: Mutex::new(LazyState::default()),
             lazy_cv: Condvar::new(),
+            lazy_dropped: AtomicU64::new(0),
+            lazy_max_queue: AtomicUsize::new(0),
         });
         if lazy_ttl > 0 {
             for i in 0..LAZY_WORKERS {
@@ -296,9 +301,23 @@ impl Cache {
         }
         if st.queue.len() >= LAZY_QUEUE_CAP {
             st.inflight.remove(&key); // 允许下一次命中再尝试
+            drop(st); // 先释放队列锁，再做计数/可观测日志
+            let dropped = self.lazy_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            // 第一次丢弃与之后每100次记录一条，避免队列饱和时反而刷爆日志。
+            if dropped == 1 || dropped % 100 == 0 {
+                crate::log::debug(format!(
+                    "lazy refresh queue full: dropped {} refresh(es) total (cap={}, max_queue_depth={})",
+                    dropped,
+                    LAZY_QUEUE_CAP,
+                    self.lazy_max_queue.load(Ordering::Relaxed)
+                ));
+            }
             return;
         }
         st.queue.push_back(LazyJob { key, ctx, next });
+        let depth = st.queue.len();
+        self.lazy_max_queue.fetch_max(depth, Ordering::Relaxed);
+        drop(st);
         self.lazy_cv.notify_one();
     }
 
@@ -482,6 +501,8 @@ pub struct UpOpts {
     pub insecure: bool,
     /// 空闲多久后丢弃长连接；None = 用协议默认（TCP/DoT 10s，DoH/H3/DoQ 30s）
     pub idle: Option<Duration>,
+    /// DoH 每上游在途请求上限（v1.1.7 可配；None = 默认 DOH_MAX_INFLIGHT=4）
+    pub max_inflight: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -551,7 +572,16 @@ impl Upstream {
         if scheme == "https" || scheme == "h2" {
             let (host, port, path) = split_url_host_path(rest, 443)?;
             let idle = opts.idle.unwrap_or(DEFAULT_IDLE_HTTP);
-            let u = crate::doh::DohUpstream::new(&host, port, &path, bootstrap, insecure, idle)?;
+            let max_inflight = opts.max_inflight.unwrap_or(crate::doh::DOH_MAX_INFLIGHT);
+            let u = crate::doh::DohUpstream::new(
+                &host,
+                port,
+                &path,
+                bootstrap,
+                insecure,
+                idle,
+                max_inflight,
+            )?;
             return Ok(Upstream::Https(u));
         }
         let sa: SocketAddr = match rest.parse() {
@@ -814,6 +844,10 @@ pub struct ForwardInfo {
     pub winner: String,
     pub waves: u8,
     pub attempts: Vec<String>,
+    /// v1.1.7 单飞观测：实际派发次数 / 因已有在途被抑制的重复派发 / 因已回坏 rcode 跳过。
+    pub dispatches: u32,
+    pub skipped_inflight: u32,
+    pub skipped_bad: u32,
 }
 
 impl Forward {
@@ -849,6 +883,9 @@ impl Forward {
         // 保留原设计的 500ms 分片重试以恢复；若把 Err 也永久跳过，会在 DoH 冷却 +
         // DoQ 短暂断连时过早退化/放大单个坏 rcode 响应的权重。
         let mut bad_done = vec![false; n];
+        // v1.1.7 单飞：每个上游在本查询内最多只有一份在途请求。收到其结果（Ok/Err）后清除，
+        // 该 Err 上游下一波仍可重试；在途期间的新波次不再向它重复派发。
+        let mut inflight = vec![false; n];
         // Err 仍按不同上游去重：选中上游全部 Err 且没有任何坏 rcode 时立即返回。
         let mut err_seen = vec![false; n];
         let mut err_distinct = 0usize;
@@ -859,14 +896,23 @@ impl Forward {
             // 每 500ms 再派发一轮（对齐 smartdns 的短切片重试）
             if waves < MAX_WAVES && Instant::now() >= next_wave {
                 for &i in &picked {
-                    // 仅跳过已明确回过坏 rcode 的上游；Err/超时的上游仍按原逻辑重发。
+                    // 仅跳过已明确回过坏 rcode 的上游；Err/超时的上游仍可在返回后的下一波重试。
                     if bad_done[i] {
+                        info.skipped_bad = info.skipped_bad.saturating_add(1);
+                        continue;
+                    }
+                    // 单飞：该上游对本查询已有一份在途请求（例如首次回复 >500ms），
+                    // 不再为同一查询派生重复副本；等它的结果 Ok/Err 回来后再决定是否重试。
+                    if inflight[i] {
+                        info.skipped_inflight = info.skipped_inflight.saturating_add(1);
                         continue;
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
+                    inflight[i] = true;
+                    info.dispatches = info.dispatches.saturating_add(1);
                     let slot = self.upstreams[i].clone();
                     let nm = slot.up.name();
                     let q2 = q.clone();
@@ -898,7 +944,10 @@ impl Forward {
             }
 
             match rx.recv_timeout(wait) {
-                Ok((Ok(m), name, _idx)) => {
+                Ok((Ok(m), name, idx)) => {
+                    if let Some(flag) = inflight.get_mut(idx) {
+                        *flag = false; // 该上游本次尝试已结束（响应）；允许后续按规则重试或标记终态
+                    }
                     // 与 mosdns v5.2+ 对齐：只有 NOERROR / NXDOMAIN 立即采用，
                     // 坏 rcode 继续等别的上游；全部都是坏 rcode 时用最后一个兜底。
                     if m.rcode() == RCODE_NOERROR || m.rcode() == RCODE_NXDOMAIN {
@@ -936,10 +985,10 @@ impl Forward {
                         ));
                     }
                     errs.push(format!("{}: bad rcode {}", name, m.rcode()));
-                    if let Some(d) = bad_done.get_mut(_idx) {
+                    if let Some(d) = bad_done.get_mut(idx) {
                         *d = true;
                     }
-                    if let Some(flag) = bad_seen.get_mut(_idx) {
+                    if let Some(flag) = bad_seen.get_mut(idx) {
                         if !*flag {
                             *flag = true;
                             bad_distinct += 1;
@@ -959,7 +1008,10 @@ impl Forward {
                     }
                     bad = Some((m, name));
                 }
-                Ok((Err(e), name, _idx)) => {
+                Ok((Err(e), name, idx)) => {
+                    if let Some(flag) = inflight.get_mut(idx) {
+                        *flag = false; // Err 也是在途结束：下一波（500ms 定时）仍可重试恢复
+                    }
                     if dbg {
                         info.attempts.push(format!(
                             "{} err @{}ms: {}",
@@ -969,7 +1021,7 @@ impl Forward {
                         ));
                     }
                     errs.push(format!("{}: {}", name, e));
-                    if let Some(f) = err_seen.get_mut(_idx) {
+                    if let Some(f) = err_seen.get_mut(idx) {
                         if !*f {
                             *f = true;
                             err_distinct += 1;
@@ -1020,6 +1072,16 @@ impl Exec for Forward {
         let q = ctx.q.clone();
         let mut info = ForwardInfo::default();
         let r = self.exchange(&q, budget, &mut info);
+        if info.skipped_inflight > 0 || info.skipped_bad > 0 {
+            log::debug(format!(
+                "forward dedup: waves={} dispatches={} skipped_inflight={} skipped_bad={} winner={}",
+                info.waves,
+                info.dispatches,
+                info.skipped_inflight,
+                info.skipped_bad,
+                if info.winner.is_empty() { "-" } else { &info.winner }
+            ));
+        }
         ctx.tries = ctx.tries.saturating_add(info.waves);
         let winner = info.winner.clone();
         if !info.attempts.is_empty() {
@@ -1705,6 +1767,15 @@ mod tests {
             1,
             "fast upstream already answered bad rcode; it must not get a second request"
         );
+        // v1.1.7 单飞：慢上游在700ms才回第一份，500ms波次不得再向仍在途的它派副本。
+        assert_eq!(
+            slow.requests.load(Ordering::SeqCst),
+            1,
+            "slow upstream had a request in flight; it must not receive an in-flight duplicate"
+        );
+        assert_eq!(info.dispatches, 2, "one dispatch per upstream is enough");
+        assert_eq!(info.skipped_inflight, 1, "500ms wave skipped the still-inflight slow upstream");
+        assert_eq!(info.skipped_bad, 1, "500ms wave skipped the upstream that answered bad rcode");
         let bad_attempts = info
             .attempts
             .iter()
@@ -1750,6 +1821,14 @@ mod tests {
             2,
             "the Err upstream must be retried in the next 500ms wave (once failed, once recovered)"
         );
+        // 另一上游仍在途，单飞保证它不被重复派发；Err 上游则按原语义获准重试。
+        assert_eq!(
+            slow_bad.requests.load(Ordering::SeqCst),
+            1,
+            "slow upstream was still in flight at the 500ms wave; no duplicate may be sent"
+        );
+        assert_eq!(info.dispatches, 3, "wave1 A+B, wave2 retries only recovered Err upstream A");
+        assert_eq!(info.skipped_inflight, 1, "slow upstream skipped once while in flight");
         assert!(
             t0.elapsed() < Duration::from_millis(1200),
             "recovery should arrive on the 500ms wave, before the 1300ms budget ends"

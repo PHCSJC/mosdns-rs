@@ -231,12 +231,24 @@ pub fn build(root: &Value) -> Result<Built, String> {
                             .and_then(|v| v.as_int())
                             .filter(|v| *v > 0)
                             .map(|v| std::time::Duration::from_secs(v as u64));
+                        // max_inflight（v1.1.7）：仅 DoH 使用；不写=默认4，显式值范围1..=64
+                        let max_inflight = match u.get("max_inflight").and_then(|v| v.as_int()) {
+                            None => None,
+                            Some(n) if (1..=(crate::doh::DOH_MAX_INFLIGHT_LIMIT as i64)).contains(&n) => Some(n as usize),
+                            Some(n) => {
+                                return Err(format!(
+                                    "upstream [{}] invalid max_inflight {} (allowed 1..={})",
+                                    tag, n, crate::doh::DOH_MAX_INFLIGHT_LIMIT
+                                ))
+                            }
+                        };
                         let opts = UpOpts {
                             server_name: server_name.map(|s| s.to_string()),
                             bootstrap: bootstrap.map(|s| s.to_string()),
                             http3,
                             insecure,
                             idle,
+                            max_inflight,
                         };
                         ups.push(UpstreamSlot {
                             up: Upstream::parse_ex(addr, &opts)?,

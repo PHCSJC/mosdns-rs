@@ -205,13 +205,17 @@ impl AddrPicker {
         }
     }
 
-    pub fn mark_bad(&self, idx: usize) {
+    /// 标记当前地址为坏。只有确实把当前下标推进到下一个地址时返回 true；
+    /// 并发响应里后续的同地址错误（cur 已是别的地址）返回 false，调用方据此避免重复打“已切换”日志。
+    pub fn mark_bad(&self, idx: usize) -> bool {
         let mut g = self.state.lock().unwrap();
         if let Some((addrs, cur, _)) = g.as_mut() {
             if *cur == idx && addrs.len() > 1 {
                 *cur = (idx + 1) % addrs.len();
+                return true;
             }
         }
+        false
     }
 
     /// 全部候选都失败：丢掉缓存，下次重新解析
