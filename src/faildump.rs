@@ -31,8 +31,10 @@ struct State {
 
 /// 同一个 (qname, qtype) 最多这么久落一次盘
 const SAME_QNAME_INTERVAL: Duration = Duration::from_secs(3600);
-/// 周期清理：最多每小时按 keep_days / max_total 清理一次（由实际写入触发，空闲进程不空转）。
+/// 周期清理：最多每小时按 keep_days / max_total 清理一次（写入路径的兜底节流）。
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
+/// v1.1.8：独立维护线程的巡检周期。无论有没有新失败样本写入，都按此周期清理过期/超额文件。
+const MAINTENANCE_TICK: Duration = Duration::from_secs(60);
 /// seen 表的上限，超过就清理过期项；清理后仍满则本次不落盘
 const SEEN_MAX: usize = 8192;
 
@@ -48,7 +50,7 @@ pub fn init(dir: PathBuf, per_min: usize, keep_days: u64, max_total_mb: u64) {
     }
     let max_total = max_total_mb * 1024 * 1024;
     cleanup(&dir, keep_days, max_total);
-    let _ = ST.set(Mutex::new(State {
+    let state = State {
         dir,
         per_min,
         keep_days,
@@ -58,7 +60,39 @@ pub fn init(dir: PathBuf, per_min: usize, keep_days: u64, max_total_mb: u64) {
         last_cleanup: Instant::now(),
         writes: 0,
         skipped: 0,
-    }));
+    };
+    if ST.set(Mutex::new(state)).is_err() {
+        return; // 已在运行，不重复起维护线程
+    }
+    // v1.1.8 BUG修复：保留期/总量清理不能只依赖 dump() 写入触发。
+    // 独立后台线程每60秒巡检一次；即使几天没有任何新失败样本，过期文件也会在到期后≤60秒被删除。
+    let spawned = std::thread::Builder::new()
+        .name("failclean".to_string())
+        .spawn(|| loop {
+            std::thread::sleep(MAINTENANCE_TICK);
+            maintenance_tick();
+        });
+    if let Err(e) = spawned {
+        // 极罕见的线程创建失败：仍保留原有“写入时每小时清理”的兜底，不影响DNS转发。
+        crate::log::warn(format!(
+            "faildump 周期清理线程创建失败: {}；退回仅写入时每小时清理",
+            e
+        ));
+    }
+}
+
+/// 一次定时维护：更新 last_cleanup 并执行清理。持有状态锁可避免与 dump() 的写入路径并发删同一批文件。
+fn maintenance_tick() {
+    if let Some(cell) = ST.get() {
+        if let Ok(mut st) = cell.lock() {
+            maintenance_sweep(&mut st);
+        }
+    }
+}
+
+fn maintenance_sweep(st: &mut State) {
+    st.last_cleanup = Instant::now();
+    cleanup(&st.dir, st.keep_days, st.max_total);
 }
 
 pub fn is_enabled() -> bool {
@@ -233,5 +267,55 @@ mod tests {
         assert!(!cleanup_due(t0, t0 + Duration::from_secs(3599)));
         assert!(cleanup_due(t0, t0 + CLEANUP_INTERVAL));
         assert!(cleanup_due(t0, t0 + Duration::from_secs(7200)));
+    }
+
+    #[test]
+    fn periodic_maintenance_deletes_expired_without_any_new_dump() {
+        use std::time::UNIX_EPOCH;
+        let tag = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mosdns-rs-faildump-test-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old-expired.txt");
+        let fresh = dir.join("fresh-kept.txt");
+        fs::write(&old, b"old-expired-sentinel").unwrap();
+        fs::write(&fresh, b"fresh-sentinel").unwrap();
+        // 把 old 的 mtime 调到4天前（保留期3天），fresh 保持现在。纯 std，无额外依赖。
+        let old_time = SystemTime::now()
+            .checked_sub(Duration::from_secs(4 * 86400))
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let mut st = State {
+            dir: dir.clone(),
+            per_min: 20,
+            keep_days: 3,
+            max_total: 1024 * 1024,
+            recent: VecDeque::new(),
+            seen: HashMap::new(),
+            last_cleanup: Instant::now(),
+            writes: 0,
+            skipped: 0,
+        };
+        // 关键：不调用 dump()、不增加 writes，只执行后台线程同一套维护函数。
+        maintenance_sweep(&mut st);
+        assert!(!old.exists(), "mtime超过keep_days的样本必须在无新dump时也被清理");
+        assert!(fresh.exists(), "未超期样本必须保留");
+        assert_eq!(st.writes, 0, "周期维护不依赖写入次数");
+        assert!(
+            st.last_cleanup.elapsed() < Duration::from_secs(5),
+            "维护完成后应刷新last_cleanup，写入路径无需重复清理"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
