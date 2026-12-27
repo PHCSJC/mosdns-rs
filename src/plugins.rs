@@ -132,11 +132,30 @@ fn msg_key(q: &Msg) -> Option<Vec<u8>> {
         bits |= 4;
     }
     let qq = &q.question[0];
-    let mut key = Vec::with_capacity(4 + qq.name.len());
+    let mut key = Vec::with_capacity(5 + qq.name.len());
     key.push(bits);
     key.extend_from_slice(&qq.qtype.to_be_bytes());
-    key.push(qq.name.len() as u8);
-    key.extend_from_slice(qq.name.as_bytes());
+    // RFC 1035: DNS 域名大小写不敏感；若存在原始 wire label 则直接按字节做 ASCII 小写，
+    // 既保证 cache key 大小写一致，也避免 non-UTF8 字节有损替换带来的碰撞。
+    if !qq.raw_labels.is_empty() {
+        for lab in &qq.raw_labels {
+            key.push(lab.len().min(63) as u8);
+            for &b in lab {
+                key.push(b.to_ascii_lowercase());
+            }
+        }
+        key.push(0);
+    } else {
+        let norm = normalize_domain(&qq.name);
+        if !norm.is_empty() {
+            for lab in norm.split('.') {
+                let bs = lab.as_bytes();
+                key.push(bs.len().min(63) as u8);
+                key.extend_from_slice(bs);
+            }
+        }
+        key.push(0);
+    }
     Some(key)
 }
 
@@ -165,16 +184,16 @@ impl Cache {
         cache
     }
 
-    fn get(&self, key: &[u8], now: Instant) -> (Option<Msg>, bool) {
+    fn get(&self, key: &[u8], now: Instant) -> (Option<(Msg, Instant)>, bool) {
         let mut g = self.inner.lock().unwrap();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         if let Some(e) = g.get_mut(key) {
             e.used = seq;
             if now < e.expire {
-                return (Some(e.msg.clone()), false);
+                return (Some((e.msg.clone(), e.stored)), false);
             }
             if self.lazy_ttl > 0 && now < e.cache_expire {
-                return (Some(e.msg.clone()), true);
+                return (Some((e.msg.clone(), e.stored)), true);
             }
             g.remove(key);
             return (None, false);
@@ -247,17 +266,10 @@ impl RExec for Cache {
         } else {
             ctx.note("cache_miss");
         }
-        if let Some(mut m) = cached {
+        if let Some((mut m, stored)) = cached {
             if lazy {
                 m.set_ttl(5);
             } else {
-                let stored = self
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .get(&key)
-                    .map(|e| e.stored)
-                    .unwrap_or(now);
                 let elapsed = now.saturating_duration_since(stored).as_secs() as u32;
                 m.subtract_ttl(elapsed);
             }
@@ -464,17 +476,20 @@ impl RExec for Redirect {
             return next.exec_next(ctx);
         }
         let org_name = ctx.q.question[0].name.clone();
+        let org_raw_labels = ctx.q.question[0].raw_labels.clone();
         let target = match self.map.lookup(&org_name) {
             Some(t) => t.clone(),
             None => return next.exec_next(ctx),
         };
         ctx.note_f(|| format!("redirect->{}", target));
         ctx.q.question[0].name = target.clone();
+        ctx.q.question[0].raw_labels.clear();
         let r = next.exec_next(ctx);
         if let Some(resp) = ctx.r.as_mut() {
             for q in resp.question.iter_mut() {
-                if q.name == target {
+                if q.name.eq_ignore_ascii_case(&target) {
                     q.name = org_name.clone();
+                    q.raw_labels = org_raw_labels.clone();
                 }
             }
             let cname = RR {
@@ -693,9 +708,14 @@ fn query_udp(addr: SocketAddr, q: &Msg, timeout: Duration) -> Res<Msg> {
     }
 }
 
-fn tcp_exchange(stream: &mut TcpStream, q: &Msg, timeout: Duration) -> Res<Msg> {
-    stream.set_read_timeout(Some(timeout)).ok();
-    stream.set_write_timeout(Some(timeout)).ok();
+fn tcp_exchange(stream: &mut TcpStream, q: &Msg, deadline: Instant) -> Res<Msg> {
+    let rem = || deadline.saturating_duration_since(Instant::now());
+    let left = rem();
+    if left.is_zero() {
+        return Err("upstream read timeout".to_string());
+    }
+    stream.set_read_timeout(Some(left)).ok();
+    stream.set_write_timeout(Some(left)).ok();
     let mut q2 = q.clone();
     q2.id = next_id();
     let bytes = q2.pack();
@@ -705,26 +725,37 @@ fn tcp_exchange(stream: &mut TcpStream, q: &Msg, timeout: Duration) -> Res<Msg> 
     stream
         .write_all(&framed)
         .map_err(|e| format!("tcp write: {}", e))?;
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut
-        {
-            "upstream read timeout".to_string()
-        } else {
-            format!("tcp read len: {}", e)
+    // 读一帧；校验 ID 防止复用连接上的迟到/乱序响应导致错答（对齐 dot.rs）
+    loop {
+        let left = rem();
+        if left.is_zero() {
+            return Err("upstream read timeout".to_string());
         }
-    })?;
-    let len = u16::from_be_bytes(len_buf) as usize;
-    if len < 12 {
-        return Err("tcp response too short".to_string());
+        stream.set_read_timeout(Some(left)).ok();
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut
+            {
+                "upstream read timeout".to_string()
+            } else {
+                format!("tcp read len: {}", e)
+            }
+        })?;
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len < 12 {
+            return Err("tcp response too short".to_string());
+        }
+        let mut buf = vec![0u8; len];
+        stream
+            .read_exact(&mut buf)
+            .map_err(|e| format!("tcp read body: {}", e))?;
+        if u16::from_be_bytes([buf[0], buf[1]]) != q2.id {
+            continue;
+        }
+        let mut r = Msg::parse(&buf)?;
+        r.id = q.id;
+        return Ok(r);
     }
-    let mut buf = vec![0u8; len];
-    stream
-        .read_exact(&mut buf)
-        .map_err(|e| format!("tcp read body: {}", e))?;
-    let mut r = Msg::parse(&buf)?;
-    r.id = q.id;
-    Ok(r)
 }
 
 /// 复用连接（与原版 mosdns 的 idle reuse 行为对齐）；连接失效时用新连接重试一次。
@@ -735,7 +766,12 @@ fn query_tcp_pooled(
     q: &Msg,
     timeout: Duration,
 ) -> Res<Msg> {
+    let deadline = Instant::now() + timeout;
     for attempt in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("upstream read timeout".to_string());
+        }
         let reused = if attempt == 0 {
             let mut g = match pool.lock() {
                 Ok(g) => g,
@@ -764,13 +800,13 @@ fn query_tcp_pooled(
         let (mut stream, was_reused) = match reused {
             Some(s) => (s, true),
             None => (
-                TcpStream::connect_timeout(&addr, timeout)
+                TcpStream::connect_timeout(&addr, left)
                     .map_err(|e| format!("tcp connect: {}", e))?,
                 false,
             ),
         };
 
-        match tcp_exchange(&mut stream, q, timeout) {
+        match tcp_exchange(&mut stream, q, deadline) {
             Ok(r) => {
                 if let Ok(mut g) = pool.lock() {
                     if g.len() < TCP_POOL_MAX {
@@ -932,6 +968,11 @@ impl Forward {
                 next_wave = Instant::now() + WAVE_INTERVAL;
             }
 
+            let any_inflight = picked.iter().any(|&i| inflight[i]);
+            if waves >= MAX_WAVES && !any_inflight {
+                // 所有波次已发完且当前没有任何在途请求，不可能再收到新响应，直接结束避免空等 deadline。
+                break;
+            }
             let now = Instant::now();
             let until_deadline = deadline.saturating_duration_since(now);
             let wait = if waves >= MAX_WAVES {
@@ -1072,7 +1113,7 @@ impl Exec for Forward {
         let q = ctx.q.clone();
         let mut info = ForwardInfo::default();
         let r = self.exchange(&q, budget, &mut info);
-        if info.skipped_inflight > 0 || info.skipped_bad > 0 {
+        if (info.skipped_inflight > 0 || info.skipped_bad > 0) && log::enabled(log::LV_DEBUG) {
             log::debug(format!(
                 "forward dedup: waves={} dispatches={} skipped_inflight={} skipped_bad={} winner={}",
                 info.waves,
@@ -1351,19 +1392,29 @@ impl RExec for PreferIpv4 {
 
         let mut ref_ctx = ctx.copy_ctx();
         ref_ctx.q.question[0].qtype = TYPE_A;
-        let mut org_ctx = ctx.copy_ctx();
+        let org_ctx = ctx.copy_ctx();
         let deadline = ctx.deadline;
 
-        let (tx_ref, rx_ref) = mpsc::channel::<bool>();
-        let (tx_org, rx_org) = mpsc::channel::<(Res, Option<Msg>)>();
+        enum PreferEv {
+            /// Some(true)=有 A 记录，Some(false)=成功但无 A 记录，None=参考查询出错/超时（不得缓存）
+            Ref(Option<bool>),
+            Org(Res, Option<Msg>, Option<String>, u8, Vec<String>),
+        }
+
+        let (tx, rx) = mpsc::channel::<PreferEv>();
+        let tx_ref = tx.clone();
+        let tx_org = tx;
 
         {
             let next = next.clone();
             std::thread::spawn(move || {
                 let mut c = ref_ctx;
                 let e = next.exec_next(&mut c);
-                let has = e.is_ok() && c.r.as_ref().map(|m| m.has_rr(TYPE_A)).unwrap_or(false);
-                let _ = tx_ref.send(has);
+                let has = match (e, c.r.as_ref()) {
+                    (Ok(()), Some(m)) => Some(m.has_rr(TYPE_A)),
+                    _ => None,
+                };
+                let _ = tx_ref.send(PreferEv::Ref(has));
             });
         }
         {
@@ -1371,28 +1422,16 @@ impl RExec for PreferIpv4 {
             std::thread::spawn(move || {
                 let mut c = org_ctx;
                 let e = next.exec_next(&mut c);
-                let _ = tx_org.send((e, c.r));
+                let _ = tx_org.send(PreferEv::Org(e, c.r, c.trace, c.tries, c.attempts));
             });
         }
 
-        let mut ref_state: Option<bool> = None;
-        let mut org_res: Option<(Res, Option<Msg>)> = None;
+        let mut ref_state: Option<Option<bool>> = None;
+        let mut org_res: Option<(Res, Option<Msg>, Option<String>, u8, Vec<String>)> = None;
         let mut org_done_at: Option<Instant> = None;
 
         loop {
-            if ref_state.is_none() {
-                if let Ok(v) = rx_ref.try_recv() {
-                    ref_state = Some(v);
-                }
-            }
-            if org_res.is_none() {
-                if let Ok(v) = rx_org.try_recv() {
-                    org_res = Some(v);
-                    org_done_at = Some(Instant::now());
-                }
-            }
-            // reference says "block AAAA"
-            if ref_state == Some(true) {
+            if ref_state == Some(Some(true)) {
                 ctx.note("prefer_v4(block)");
                 self.cache_put(qname.clone(), true);
                 let r = gen_empty_reply(&ctx.q, RCODE_NOERROR);
@@ -1401,36 +1440,80 @@ impl RExec for PreferIpv4 {
             }
             if org_res.is_some() {
                 match ref_state {
-                    Some(false) => {
+                    Some(Some(false)) => {
+                        let (e, r, trace, tries, attempts) = org_res.take().unwrap();
+                        apply_branch(ctx, r, trace, tries, attempts);
                         ctx.note("prefer_v4(pass)");
                         self.cache_put(qname.clone(), false);
-                        let (e, r) = org_res.take().unwrap();
-                        apply_branch(ctx, r);
+                        return e;
+                    }
+                    Some(None) => {
+                        // 参考 A 查询失败：放行本次 AAAA，但不写入缓存（避免误放行 1 小时）
+                        let (e, r, trace, tries, attempts) = org_res.take().unwrap();
+                        apply_branch(ctx, r, trace, tries, attempts);
+                        ctx.note("prefer_v4(pass,ref-err)");
                         return e;
                     }
                     None => {
                         let waited = org_done_at.map(|t| t.elapsed()).unwrap_or_default();
                         if waited >= Duration::from_millis(500) {
+                            let (e, r, trace, tries, attempts) = org_res.take().unwrap();
+                            apply_branch(ctx, r, trace, tries, attempts);
                             ctx.note("prefer_v4(pass,no-ref)");
-                            let (e, r) = org_res.take().unwrap();
-                            apply_branch(ctx, r);
                             return e;
                         }
                     }
-                    Some(true) => unreachable!(),
+                    Some(Some(true)) => unreachable!(),
                 }
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err("prefer_ipv4: deadline exceeded".to_string());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            let mut wait = deadline.saturating_duration_since(now);
+            if let Some(t) = org_done_at {
+                if ref_state.is_none() {
+                    let ref_wait = Duration::from_millis(500).saturating_sub(t.elapsed());
+                    wait = wait.min(ref_wait);
+                }
+            }
+            match rx.recv_timeout(wait) {
+                Ok(PreferEv::Ref(v)) => ref_state = Some(v),
+                Ok(PreferEv::Org(e, r, trace, tries, attempts)) => {
+                    org_res = Some((e, r, trace, tries, attempts));
+                    org_done_at = Some(Instant::now());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if org_res.is_some() {
+                        let (e, r, trace, tries, attempts) = org_res.take().unwrap();
+                        apply_branch(ctx, r, trace, tries, attempts);
+                        ctx.note("prefer_v4(pass,no-ref)");
+                        return e;
+                    }
+                    return Err("prefer_ipv4: worker disconnected".to_string());
+                }
+            }
         }
     }
 }
 
-fn apply_branch(ctx: &mut QCtx, r: Option<Msg>) {
+fn apply_branch(
+    ctx: &mut QCtx,
+    r: Option<Msg>,
+    trace: Option<String>,
+    tries: u8,
+    attempts: Vec<String>,
+) {
     ctx.r = r;
     ctx.resp_gen += 1;
+    if trace.is_some() {
+        ctx.trace = trace;
+    }
+    ctx.tries = tries;
+    if !attempts.is_empty() {
+        ctx.attempts = attempts;
+    }
 }
 
 // ==================== fallback ====================
@@ -1446,7 +1529,7 @@ impl Exec for Fallback {
     fn exec(&self, ctx: &mut QCtx) -> Res {
         let p_ctx = ctx.copy_ctx();
         let s_ctx = ctx.copy_ctx();
-        let (tx, rx) = mpsc::channel::<Option<Msg>>();
+        let (tx, rx) = mpsc::channel::<Option<(Msg, Option<String>, u8, Vec<String>)>>();
 
         let (tx_p, tx_s) = (tx.clone(), tx.clone());
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -1463,7 +1546,7 @@ impl Exec for Fallback {
                 match (e, c.r) {
                     (Ok(()), Some(r)) => {
                         let _ = done_tx.send(());
-                        let _ = tx_p.send(Some(r));
+                        let _ = tx_p.send(Some((r, c.trace, c.tries, c.attempts)));
                     }
                     _ => {
                         let _ = fail_tx.send(());
@@ -1483,31 +1566,34 @@ impl Exec for Fallback {
                     }
                 }
                 let e = sec.exec(&mut c);
-                let r = match e {
-                    Ok(()) => c.r,
-                    Err(_) => None,
+                let r = match (e, c.r) {
+                    (Ok(()), Some(r)) => Some((r, c.trace, c.tries, c.attempts)),
+                    _ => None,
                 };
                 let _ = tx_s.send(r);
             });
         }
         drop(tx);
 
-        for _ in 0..2 {
-            if Instant::now() >= ctx.deadline {
+        let mut finished = 0usize;
+        while finished < 2 {
+            let left = ctx.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Err("fallback: deadline exceeded".to_string());
             }
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Some(r)) => {
+            match rx.recv_timeout(left) {
+                Ok(Some((r, trace, tries, attempts))) => {
+                    apply_branch(ctx, Some(r), trace, tries, attempts);
                     ctx.note("fallback(ok)");
-                    ctx.set_resp(r);
                     return Ok(());
                 }
-                Ok(None) => continue,
-                Err(_) => {
-                    if Instant::now() >= ctx.deadline {
-                        return Err("fallback: deadline exceeded".to_string());
-                    }
+                Ok(None) => {
+                    finished += 1;
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err("fallback: deadline exceeded".to_string());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         Err("no valid response from both primary and secondary".to_string())
@@ -1754,6 +1840,7 @@ mod tests {
         q.flags = FLAG_RD;
         q.question.push(Question {
             name: "example.test.".to_string(),
+            raw_labels: Vec::new(),
             qtype: TYPE_A,
             qclass: CLASS_IN,
         });
@@ -1804,6 +1891,7 @@ mod tests {
         q.flags = FLAG_RD;
         q.question.push(Question {
             name: "example.test.".to_string(),
+            raw_labels: Vec::new(),
             qtype: TYPE_A,
             qclass: CLASS_IN,
         });
@@ -1832,6 +1920,68 @@ mod tests {
         assert!(
             t0.elapsed() < Duration::from_millis(1200),
             "recovery should arrive on the 500ms wave, before the 1300ms budget ends"
+        );
+    }
+
+    #[test]
+    fn msg_key_is_case_insensitive_and_uses_raw_labels() {
+        let mk = |name: &str, raw_labels: Vec<Vec<u8>>| {
+            let mut m = Msg::new();
+            m.question.push(Question {
+                name: name.to_string(),
+                raw_labels,
+                qtype: TYPE_A,
+                qclass: CLASS_IN,
+            });
+            msg_key(&m).unwrap()
+        };
+        assert_eq!(mk("Example.COM.", Vec::new()), mk("example.com.", Vec::new()));
+        assert_eq!(
+            mk(
+                "Example.COM.",
+                vec![b"Example".to_vec(), b"COM".to_vec()]
+            ),
+            mk(
+                "example.com.",
+                vec![b"example".to_vec(), b"com".to_vec()]
+            )
+        );
+        // Two distinct non-UTF-8 wire labels that both display as U+FFFD must not collide
+        assert_ne!(
+            mk("\u{fffd}.test.", vec![vec![0xfe], b"test".to_vec()]),
+            mk("\u{fffd}.test.", vec![vec![0xff], b"test".to_vec()])
+        );
+    }
+
+    #[test]
+    fn forward_exits_early_when_waves_exhausted_and_nothing_inflight() {
+        let bad_srv = FakeDnsServer::start(RCODE_SERVFAIL, Duration::ZERO);
+        // Bind and drop to obtain a closed local port that refuses immediately.
+        let closed_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let fwd = Forward {
+            upstreams: vec![tcp_slot(bad_srv.addr), tcp_slot(closed_addr)],
+            concurrent: 2,
+        };
+        let mut q = Msg::new();
+        q.id = 0x9999;
+        q.flags = FLAG_RD;
+        q.question.push(Question {
+            name: "example.test.".to_string(),
+            raw_labels: Vec::new(),
+            qtype: TYPE_A,
+            qclass: CLASS_IN,
+        });
+        let mut info = ForwardInfo::default();
+        let t0 = Instant::now();
+        let r = fwd.exchange(&q, Duration::from_secs(5), &mut info);
+        assert_eq!(r.unwrap().rcode(), RCODE_SERVFAIL);
+        assert!(
+            t0.elapsed() < Duration::from_millis(3000),
+            "should exit right after MAX_WAVES when nothing is in flight, took {:?}",
+            t0.elapsed()
         );
     }
 }

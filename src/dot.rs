@@ -268,7 +268,7 @@ impl DotUpstream {
                 Some(s) => (s, true),
                 None => (self.connect(left)?, false),
             };
-            match exchange(&mut stream, &framed, q.id) {
+            match exchange(&mut stream, &framed, q.id, deadline) {
                 Ok(r) => {
                     if let Ok(mut g) = self.pool.lock() {
                         if g.len() < DOT_POOL_MAX {
@@ -290,18 +290,31 @@ impl DotUpstream {
     }
 }
 
-fn exchange(stream: &mut TlsStream, framed: &[u8], orig_id: u16) -> Result<Msg, String> {
+fn exchange(
+    stream: &mut TlsStream,
+    framed: &[u8],
+    orig_id: u16,
+    deadline: Instant,
+) -> Result<Msg, String> {
     use std::io::{Read, Write};
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("dot response timeout".to_string());
+    }
+    stream.sock.set_write_timeout(Some(left)).ok();
+    stream.sock.set_read_timeout(Some(left)).ok();
     stream
         .write_all(framed)
         .map_err(|e| format!("dot write: {}", e))?;
     stream.flush().ok();
     // 读一帧；ID 不匹配说明是上一条查询的迟到响应，继续读（防止错答）
-    let start = Instant::now();
+    let expect_id = sent_id(framed);
     loop {
-        if start.elapsed() > Duration::from_secs(5) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Err("dot response timeout".to_string());
         }
+        stream.sock.set_read_timeout(Some(left)).ok();
         let mut len_buf = [0u8; 2];
         stream
             .read_exact(&mut len_buf)
@@ -314,12 +327,12 @@ fn exchange(stream: &mut TlsStream, framed: &[u8], orig_id: u16) -> Result<Msg, 
         stream
             .read_exact(&mut buf)
             .map_err(|e| format!("dot read body: {}", e))?;
+        if u16::from_be_bytes([buf[0], buf[1]]) != expect_id {
+            continue;
+        }
         let Ok(mut m) = Msg::parse(&buf) else {
             continue;
         };
-        if u16::from_be_bytes([buf[0], buf[1]]) != sent_id(framed) {
-            continue;
-        }
         m.id = orig_id;
         return Ok(m);
     }

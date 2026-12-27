@@ -12,6 +12,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -48,7 +49,7 @@ pub fn init(dir: PathBuf, per_min: usize, keep_days: u64, max_total_mb: u64) {
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let max_total = max_total_mb * 1024 * 1024;
+    let max_total = max_total_mb.saturating_mul(1024 * 1024);
     cleanup(&dir, keep_days, max_total);
     let state = State {
         dir,
@@ -81,15 +82,29 @@ pub fn init(dir: PathBuf, per_min: usize, keep_days: u64, max_total_mb: u64) {
     }
 }
 
-/// 一次定时维护：更新 last_cleanup 并执行清理。持有状态锁可避免与 dump() 的写入路径并发删同一批文件。
+/// 一次定时维护：仅短时间持锁读取参数并刷新 last_cleanup，实际目录扫描/删除在锁外执行，
+/// 避免慢速 U 盘（/mnt）抖动时阻塞 dump() 所在的 DNS 工作线程。
 fn maintenance_tick() {
-    if let Some(cell) = ST.get() {
-        if let Ok(mut st) = cell.lock() {
-            maintenance_sweep(&mut st);
-        }
+    static SWEEPING: AtomicBool = AtomicBool::new(false);
+    if SWEEPING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
     }
+    let job = ST.get().and_then(|cell| {
+        cell.lock().ok().map(|mut st| {
+            st.last_cleanup = Instant::now();
+            (st.dir.clone(), st.keep_days, st.max_total)
+        })
+    });
+    if let Some((dir, keep_days, max_total)) = job {
+        cleanup(&dir, keep_days, max_total);
+    }
+    SWEEPING.store(false, Ordering::Release);
 }
 
+#[cfg(test)]
 fn maintenance_sweep(st: &mut State) {
     st.last_cleanup = Instant::now();
     cleanup(&st.dir, st.keep_days, st.max_total);
@@ -113,8 +128,8 @@ pub fn dump(stamp: &str, qname: &str, qtype: u16, header: &str, raw_hex: &str) -
 
     let now = Instant::now();
 
-    // 闸 0：同名同类型查询每小时只留一条（定时探测死域名时最有效）
-    let key = format!("{}|{}", qname, qtype);
+    // 闸 0：同名同类型查询每小时只留一条（大小写不敏感，防止 0x20 大小写随机化绕过限流）
+    let key = format!("{}|{}", crate::dns::normalize_domain(qname), qtype);
     if let Some(t) = st.seen.get(&key) {
         if now.duration_since(*t) < SAME_QNAME_INTERVAL {
             st.skipped += 1;
@@ -154,6 +169,10 @@ pub fn dump(stamp: &str, qname: &str, qtype: u16, header: &str, raw_hex: &str) -
         body.push('\n');
     }
     let ok = fs::write(&path, body.as_bytes()).is_ok();
+    if !ok {
+        st.recent.pop_back();
+        return false;
+    }
 
     // 记录本次落盘时刻；表满时先清理过期项
     if st.seen.len() >= SEEN_MAX {
@@ -167,13 +186,13 @@ pub fn dump(stamp: &str, qname: &str, qtype: u16, header: &str, raw_hex: &str) -
 
     st.writes += 1;
 
-    // 时间触发的定期清理：低失败率（远不到每 200 个文件）时也必须让保留期生效。
-    // 用 last_cleanup 节流，不会每个文件都 read_dir，也不依赖 writes 的倍数。
-    if cleanup_due(st.last_cleanup, now) {
-        let (dir, keep_days, max_total) = (st.dir.clone(), st.keep_days, st.max_total);
+    // 时间触发的定期清理：锁外执行 fs 遍历/删除，不阻塞其它线程。
+    let do_cleanup = if cleanup_due(st.last_cleanup, now) {
         st.last_cleanup = now;
-        cleanup(&dir, keep_days, max_total);
-    }
+        Some((st.dir.clone(), st.keep_days, st.max_total))
+    } else {
+        None
+    };
     if st.skipped > 0 && st.writes % 200 == 0 {
         crate::log::debug(format!(
             "faildump 已写入 {} 个样本，因限流跳过 {} 个（目录 {}）",
@@ -181,6 +200,10 @@ pub fn dump(stamp: &str, qname: &str, qtype: u16, header: &str, raw_hex: &str) -
             st.skipped,
             st.dir.display()
         ));
+    }
+    drop(st);
+    if let Some((dir, keep_days, max_total)) = do_cleanup {
+        cleanup(&dir, keep_days, max_total);
     }
     ok
 }

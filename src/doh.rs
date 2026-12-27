@@ -451,11 +451,25 @@ impl DohUpstream {
                     continue;
                 }
             };
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.rt.block_on(self.exchange(send_req, bytes.clone(), left)) {
+            match self.rt.block_on(self.exchange(send_req, bytes.clone(), deadline)) {
                 Ok(resp) => {
+                    let mut m = match Msg::parse(&resp) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            // 响应体损坏不算健康成功：按传输/协议层错误失效本连接并重试一次。
+                            self.stat_transport_err.fetch_add(1, Ordering::Relaxed);
+                            self.invalidate_client(conn_id);
+                            let msg = format!("doh parse: {}", e);
+                            if attempt == 1 {
+                                return Err(msg);
+                            }
+                            if log::enabled(log::LV_DEBUG) {
+                                log::debug(format!("doh retry after error: {}", msg));
+                            }
+                            continue;
+                        }
+                    };
                     self.note_success();
-                    let mut m = Msg::parse(&resp)?;
                     m.id = q.id;
                     return Ok(m);
                 }
@@ -540,7 +554,7 @@ impl DohUpstream {
         &self,
         send_req: SendRequest<Bytes>,
         body: Vec<u8>,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<Vec<u8>, DohFailure> {
         let uri = format!("https://{}{}", self.authority, self.path);
         let req = Request::builder()
@@ -552,7 +566,12 @@ impl DohUpstream {
             .body(())
             .map_err(|e| DohFailure::other(format!("doh build request: {}", e)))?;
 
-        let mut sender = tokio::time::timeout(timeout, send_req.ready())
+        let rem = || deadline.saturating_duration_since(Instant::now());
+        let left = rem();
+        if left.is_zero() {
+            return Err(DohFailure::other("doh timeout".to_string()));
+        }
+        let mut sender = tokio::time::timeout(left, send_req.ready())
             .await
             .map_err(|_| DohFailure::other("doh ready timeout".to_string()))?
             .map_err(|e| DohFailure::other(format!("doh connection not ready: {}", e)))?;
@@ -564,7 +583,11 @@ impl DohUpstream {
             .send_data(Bytes::from(body), true)
             .map_err(|e| DohFailure::other(format!("doh send body: {}", e)))?;
 
-        let resp = tokio::time::timeout(timeout, resp)
+        let left = rem();
+        if left.is_zero() {
+            return Err(DohFailure::other("doh response timeout".to_string()));
+        }
+        let resp = tokio::time::timeout(left, resp)
             .await
             .map_err(|_| DohFailure::other("doh response timeout".to_string()))?
             .map_err(|e| DohFailure::other(format!("doh response: {}", e)))?;
@@ -582,7 +605,11 @@ impl DohUpstream {
         let mut body = resp.into_body();
         let mut out = Vec::new();
         loop {
-            match tokio::time::timeout(timeout, body.data()).await {
+            let left = rem();
+            if left.is_zero() {
+                return Err(DohFailure::other("doh body timeout".to_string()));
+            }
+            match tokio::time::timeout(left, body.data()).await {
                 Ok(Some(Ok(chunk))) => {
                     out.extend_from_slice(&chunk);
                     let _ = body.flow_control().release_capacity(chunk.len());

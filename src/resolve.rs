@@ -10,36 +10,55 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::dns::{Msg, RData, TYPE_A};
+use std::sync::atomic::{AtomicU16, Ordering};
+
+use crate::dns::{Msg, RData, FLAG_RD, TYPE_A};
+
+static BOOTSTRAP_SEQ: AtomicU16 = AtomicU16::new(1);
 
 /// 用指定 DNS 服务器查全部 A 记录
 fn query_a_via(server: SocketAddr, host: &str, timeout: Duration) -> Result<Vec<IpAddr>, String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bootstrap bind: {}", e))?;
-    sock.set_read_timeout(Some(timeout)).ok();
+    let bind = if server.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let sock = std::net::UdpSocket::bind(bind).map_err(|e| format!("bootstrap bind: {}", e))?;
+    sock.connect(server)
+        .map_err(|e| format!("bootstrap connect {}: {}", server, e))?;
 
     let mut q = Msg::default();
-    q.id = (std::time::SystemTime::now()
+    let seq = BOOTSTRAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(1) & 0xffff) as u16;
+        .map(|d| d.subsec_nanos() as u16)
+        .unwrap_or(1);
+    q.id = nanos.wrapping_add(seq.wrapping_mul(0x9E37)) | 1;
+    q.flags = FLAG_RD;
     q.question.push(crate::dns::Question {
         name: host.trim_end_matches('.').to_string(),
+        raw_labels: Vec::new(),
         qtype: TYPE_A,
         qclass: 1,
     });
     let bytes = q.pack();
-    sock.send_to(&bytes, server)
+    sock.send(&bytes)
         .map_err(|e| format!("bootstrap send {}: {}", server, e))?;
 
     let mut buf = vec![0u8; 4096];
     let start = std::time::Instant::now();
     loop {
-        if start.elapsed() >= timeout {
+        let rem = timeout.saturating_sub(start.elapsed());
+        if rem.is_zero() {
             return Err(format!("bootstrap query {} via {}: timeout", host, server));
         }
-        match sock.recv_from(&mut buf) {
-            Ok((n, _)) => {
+        sock.set_read_timeout(Some(rem)).ok();
+        match sock.recv(&mut buf) {
+            Ok(n) => {
                 if let Ok(r) = Msg::parse(&buf[..n]) {
+                    if r.id != q.id {
+                        continue;
+                    }
                     let mut ips: Vec<IpAddr> = Vec::new();
                     for rr in &r.answer {
                         if let RData::A(ip) = rr.rdata {

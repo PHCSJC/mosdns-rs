@@ -132,6 +132,16 @@ fn as_tag(v: &Value) -> String {
     v.as_str().unwrap_or("").trim().to_string()
 }
 
+fn opt_int_checked(v: Option<&Value>, field: &str) -> Result<Option<i64>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_int()
+            .map(Some)
+            .ok_or_else(|| format!("config field [{}] must be an integer", field)),
+    }
+}
+
 pub fn build(root: &Value) -> Result<Built, String> {
     let mut log_level = "info".to_string();
     let mut log_file = None;
@@ -165,11 +175,20 @@ pub fn build(root: &Value) -> Result<Built, String> {
 
         match typ.as_str() {
             "cache" => {
-                let size = args.get("size").and_then(|v| v.as_int()).unwrap_or(1024) as usize;
-                let lazy = args
-                    .get("lazy_cache_ttl")
-                    .and_then(|v| v.as_int())
-                    .unwrap_or(0) as u32;
+                let size = opt_int_checked(args.get("size"), "cache.size")?.unwrap_or(1024);
+                if size < 0 {
+                    return Err(format!("plugin [{}] invalid cache size {}", tag, size));
+                }
+                let size = size as usize;
+                let lazy = opt_int_checked(args.get("lazy_cache_ttl"), "cache.lazy_cache_ttl")?
+                    .unwrap_or(0);
+                if lazy < 0 {
+                    return Err(format!(
+                        "plugin [{}] invalid lazy_cache_ttl {}",
+                        tag, lazy
+                    ));
+                }
+                let lazy = lazy as u32;
                 let c = crate::plugins::Cache::new(size, lazy);
                 reg.insert(&tag, Entry::Rec(c));
                 log::info(format!("plugin [{}] cache size={} lazy={}", tag, size, lazy));
@@ -226,22 +245,37 @@ pub fn build(root: &Value) -> Result<Built, String> {
                             ));
                         }
                         // idle_timeout 单位秒；<=0 或缺省表示用协议默认
-                        let idle = u
-                            .get("idle_timeout")
-                            .and_then(|v| v.as_int())
+                        let idle = opt_int_checked(u.get("idle_timeout"), "upstream.idle_timeout")?
                             .filter(|v| *v > 0)
                             .map(|v| std::time::Duration::from_secs(v as u64));
-                        // max_inflight（v1.1.7）：仅 DoH 使用；不写=默认4，显式值范围1..=64
-                        let max_inflight = match u.get("max_inflight").and_then(|v| v.as_int()) {
-                            None => None,
-                            Some(n) if (1..=(crate::doh::DOH_MAX_INFLIGHT_LIMIT as i64)).contains(&n) => Some(n as usize),
-                            Some(n) => {
-                                return Err(format!(
-                                    "upstream [{}] invalid max_inflight {} (allowed 1..={})",
-                                    tag, n, crate::doh::DOH_MAX_INFLIGHT_LIMIT
-                                ))
-                            }
-                        };
+                        // max_inflight（v1.1.7）：仅 DoH (HTTP/2) 使用；不写=默认4，显式值范围1..=64
+                        let max_inflight =
+                            match opt_int_checked(u.get("max_inflight"), "upstream.max_inflight")? {
+                                None => None,
+                                Some(n)
+                                    if (1..=(crate::doh::DOH_MAX_INFLIGHT_LIMIT as i64))
+                                        .contains(&n) =>
+                                {
+                                    let is_h2 = (addr.starts_with("https://")
+                                        || addr.starts_with("h2://"))
+                                        && !http3;
+                                    if !is_h2 {
+                                        log::warn(format!(
+                                            "upstream {} 的 max_inflight={} 仅对 DoH (HTTP/2) 生效，已忽略",
+                                            addr, n
+                                        ));
+                                    }
+                                    Some(n as usize)
+                                }
+                                Some(n) => {
+                                    return Err(format!(
+                                        "upstream [{}] invalid max_inflight {} (allowed 1..={})",
+                                        tag,
+                                        n,
+                                        crate::doh::DOH_MAX_INFLIGHT_LIMIT
+                                    ))
+                                }
+                            };
                         let opts = UpOpts {
                             server_name: server_name.map(|s| s.to_string()),
                             bootstrap: bootstrap.map(|s| s.to_string()),
@@ -258,10 +292,15 @@ pub fn build(root: &Value) -> Result<Built, String> {
                 if ups.is_empty() {
                     return Err(format!("plugin [{}] forward has no upstream", tag));
                 }
-                let concurrent = args
-                    .get("concurrent")
-                    .and_then(|v| v.as_int())
-                    .unwrap_or(1) as usize;
+                let concurrent = opt_int_checked(args.get("concurrent"), "forward.concurrent")?
+                    .unwrap_or(1);
+                if concurrent < 1 {
+                    return Err(format!(
+                        "plugin [{}] invalid concurrent {} (must be >= 1)",
+                        tag, concurrent
+                    ));
+                }
+                let concurrent = concurrent as usize;
                 reg.insert(
                     &tag,
                     Entry::Plain(Arc::new(Forward {
@@ -323,9 +362,7 @@ pub fn build(root: &Value) -> Result<Built, String> {
                     .ok_or_else(|| format!("cannot find primary executable {}", ptag))?;
                 let secondary = exec_of(&reg, &stag)
                     .ok_or_else(|| format!("cannot find secondary executable {}", stag))?;
-                let threshold = args
-                    .get("threshold")
-                    .and_then(|v| v.as_int())
+                let threshold = opt_int_checked(args.get("threshold"), "fallback.threshold")?
                     .unwrap_or(500)
                     .max(1) as u64;
                 let always = args
@@ -597,5 +634,23 @@ impl Exec for DebugPrint {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_int_checked_rejects_non_integer() {
+        assert_eq!(opt_int_checked(None, "f").unwrap(), None);
+        assert_eq!(opt_int_checked(Some(&Value::Null), "f").unwrap(), None);
+        assert_eq!(opt_int_checked(Some(&Value::Int(4)), "f").unwrap(), Some(4));
+        assert_eq!(
+            opt_int_checked(Some(&Value::Str("16".to_string())), "f").unwrap(),
+            Some(16)
+        );
+        assert!(opt_int_checked(Some(&Value::Str("abc".to_string())), "f").is_err());
+        assert!(opt_int_checked(Some(&Value::Bool(true)), "f").is_err());
     }
 }

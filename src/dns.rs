@@ -35,6 +35,9 @@ pub const RCODE_REFUSED: u16 = 5;
 #[derive(Clone, Debug)]
 pub struct Question {
     pub name: String,
+    /// Original wire-format labels (preserving non-UTF-8 bytes and literal `.`).
+    /// Empty for manually constructed questions, in which case `name` is used.
+    pub raw_labels: Vec<Vec<u8>>,
     pub qtype: u16,
     pub qclass: u16,
 }
@@ -285,7 +288,7 @@ impl Msg {
 
         let mut pos = 12usize;
         for _ in 0..qd {
-            let name = read_name(buf, &mut pos)?;
+            let (name, raw_labels) = read_name_with_labels(buf, &mut pos)?;
             if pos + 4 > buf.len() {
                 return Err("question truncated".to_string());
             }
@@ -294,6 +297,7 @@ impl Msg {
             pos += 4;
             m.question.push(Question {
                 name,
+                raw_labels,
                 qtype,
                 qclass,
             });
@@ -322,9 +326,14 @@ impl Msg {
         out.extend_from_slice(&(self.ns.len() as u16).to_be_bytes());
         out.extend_from_slice(&(self.extra.len() as u16).to_be_bytes());
 
-        let mut comp: HashMap<String, u16> = HashMap::new();
+        let mut comp: HashMap<Vec<u8>, u16> = HashMap::new();
         for q in &self.question {
-            write_name(&mut out, &q.name, &mut comp);
+            if !q.raw_labels.is_empty() {
+                let labels: Vec<&[u8]> = q.raw_labels.iter().map(|v| v.as_slice()).collect();
+                write_labels(&mut out, &labels, &mut comp);
+            } else {
+                write_name(&mut out, &q.name, &mut comp);
+            }
             out.extend_from_slice(&q.qtype.to_be_bytes());
             out.extend_from_slice(&q.qclass.to_be_bytes());
         }
@@ -427,7 +436,7 @@ pub fn fake_soa(name: &str) -> RR {
 /// mosdns dnsutils.GenEmptyReply
 pub fn gen_empty_reply(q: &Msg, rcode: u16) -> Msg {
     let mut r = q.set_reply(rcode);
-    let name = if q.question.len() > 1 {
+    let name = if !q.question.is_empty() {
         q.question[0].name.clone()
     } else {
         ".".to_string()
@@ -468,8 +477,9 @@ pub fn no_data_reply(q: &Msg) -> Msg {
     r
 }
 
-fn read_name(buf: &[u8], pos: &mut usize) -> Result<String, String> {
+fn read_name_with_labels(buf: &[u8], pos: &mut usize) -> Result<(String, Vec<Vec<u8>>), String> {
     let mut name = String::new();
+    let mut raw_labels: Vec<Vec<u8>> = Vec::new();
     let mut p = *pos;
     let mut jumped = false;
     let mut jumps = 0usize;
@@ -508,7 +518,9 @@ fn read_name(buf: &[u8], pos: &mut usize) -> Result<String, String> {
         if p + 1 + l > buf.len() {
             return Err("label out of range".to_string());
         }
-        let s = String::from_utf8_lossy(&buf[p + 1..p + 1 + l]);
+        let raw = &buf[p + 1..p + 1 + l];
+        raw_labels.push(raw.to_vec());
+        let s = String::from_utf8_lossy(raw);
         name.push_str(&s);
         name.push('.');
         p += 1 + l;
@@ -516,7 +528,11 @@ fn read_name(buf: &[u8], pos: &mut usize) -> Result<String, String> {
     if name.is_empty() {
         name.push('.');
     }
-    Ok(name)
+    Ok((name, raw_labels))
+}
+
+fn read_name(buf: &[u8], pos: &mut usize) -> Result<String, String> {
+    read_name_with_labels(buf, pos).map(|(n, _)| n)
 }
 
 fn read_rr(buf: &[u8], pos: &mut usize) -> Result<RR, String> {
@@ -553,7 +569,7 @@ fn read_rr(buf: &[u8], pos: &mut usize) -> Result<RR, String> {
         }
         TYPE_NS | TYPE_CNAME | TYPE_PTR | TYPE_DNAME | TYPE_MB | TYPE_MD | TYPE_MF => {
             let mut p = start;
-            let n = read_name(buf, &mut p)?;
+            let n = read_name(&buf[..end], &mut p)?;
             *pos = end;
             RData::Name(n)
         }
@@ -564,14 +580,14 @@ fn read_rr(buf: &[u8], pos: &mut usize) -> Result<RR, String> {
             }
             let pref = u16::from_be_bytes([buf[p], buf[p + 1]]);
             p += 2;
-            let n = read_name(buf, &mut p)?;
+            let n = read_name(&buf[..end], &mut p)?;
             *pos = end;
             RData::Mx(pref, n)
         }
         TYPE_SOA => {
             let mut p = start;
-            let mname = read_name(buf, &mut p)?;
-            let rname = read_name(buf, &mut p)?;
+            let mname = read_name(&buf[..end], &mut p)?;
+            let rname = read_name(&buf[..end], &mut p)?;
             if p + 20 > end {
                 return Err("bad soa".to_string());
             }
@@ -594,7 +610,7 @@ fn read_rr(buf: &[u8], pos: &mut usize) -> Result<RR, String> {
             let weight = u16::from_be_bytes([buf[p + 2], buf[p + 3]]);
             let port = u16::from_be_bytes([buf[p + 4], buf[p + 5]]);
             p += 6;
-            let target = read_name(buf, &mut p)?;
+            let target = read_name(&buf[..end], &mut p)?;
             *pos = end;
             RData::Srv(prio, weight, port, target)
         }
@@ -614,15 +630,20 @@ fn read_rr(buf: &[u8], pos: &mut usize) -> Result<RR, String> {
     })
 }
 
-fn write_name(out: &mut Vec<u8>, name: &str, comp: &mut HashMap<String, u16>) {
-    let trimmed = name.strip_suffix('.').unwrap_or(name);
-    if trimmed.is_empty() {
+fn write_labels(out: &mut Vec<u8>, labels: &[&[u8]], comp: &mut HashMap<Vec<u8>, u16>) {
+    if labels.is_empty() {
         out.push(0);
         return;
     }
-    let labels: Vec<&str> = trimmed.split('.').collect();
     for i in 0..labels.len() {
-        let suffix = labels[i..].join(".").to_ascii_lowercase();
+        let mut suffix = Vec::new();
+        for lab in &labels[i..] {
+            let l = lab.len().min(63);
+            suffix.push(l as u8);
+            for &b in &lab[..l] {
+                suffix.push(b.to_ascii_lowercase());
+            }
+        }
         if let Some(&off) = comp.get(&suffix) {
             if off <= 0x3FFF {
                 out.extend_from_slice(&(0xC000u16 | off).to_be_bytes());
@@ -632,20 +653,24 @@ fn write_name(out: &mut Vec<u8>, name: &str, comp: &mut HashMap<String, u16>) {
         if out.len() <= 0x3FFF {
             comp.insert(suffix, out.len() as u16);
         }
-        let l = labels[i].len();
-        if l > 63 {
-            // oversize label: write as-is truncated (should not happen in practice)
-            out.push(63);
-            out.extend_from_slice(&labels[i].as_bytes()[..63]);
-        } else {
-            out.push(l as u8);
-            out.extend_from_slice(labels[i].as_bytes());
-        }
+        let l = labels[i].len().min(63);
+        out.push(l as u8);
+        out.extend_from_slice(&labels[i][..l]);
     }
     out.push(0);
 }
 
-fn write_rr(out: &mut Vec<u8>, rr: &RR, comp: &mut HashMap<String, u16>) {
+fn write_name(out: &mut Vec<u8>, name: &str, comp: &mut HashMap<Vec<u8>, u16>) {
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        out.push(0);
+        return;
+    }
+    let labels: Vec<&[u8]> = trimmed.split('.').map(|s| s.as_bytes()).collect();
+    write_labels(out, &labels, comp);
+}
+
+fn write_rr(out: &mut Vec<u8>, rr: &RR, comp: &mut HashMap<Vec<u8>, u16>) {
     write_name(out, &rr.name, comp);
     out.extend_from_slice(&rr.rtype.to_be_bytes());
     out.extend_from_slice(&rr.class.to_be_bytes());
@@ -690,4 +715,67 @@ fn write_rr(out: &mut Vec<u8>, rr: &RR, comp: &mut HashMap<String, u16>) {
     let rdlen = out.len() - len_pos - 2;
     out[len_pos] = ((rdlen >> 8) & 0xFF) as u8;
     out[len_pos + 1] = (rdlen & 0xFF) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gen_empty_reply_uses_question_owner() {
+        let mut q = Msg::new();
+        q.id = 42;
+        q.flags = FLAG_RD;
+        q.question.push(Question {
+            name: "example.com.".to_string(),
+            raw_labels: Vec::new(),
+            qtype: TYPE_AAAA,
+            qclass: CLASS_IN,
+        });
+        let r = gen_empty_reply(&q, RCODE_NOERROR);
+        assert_eq!(r.ns.len(), 1);
+        assert_eq!(r.ns[0].name, "example.com.");
+    }
+
+    #[test]
+    fn raw_labels_roundtrip_non_utf8_and_literal_dot() {
+        let mut pkt = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        // label 1: b"a.b" (literal dot), label 2: b"\xff\x01" (non-UTF-8), label 3: b"local"
+        pkt.push(3);
+        pkt.extend_from_slice(b"a.b");
+        pkt.push(2);
+        pkt.extend_from_slice(&[0xff, 0x01]);
+        pkt.push(5);
+        pkt.extend_from_slice(b"local");
+        pkt.push(0);
+        pkt.extend_from_slice(&TYPE_A.to_be_bytes());
+        pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
+
+        let m1 = Msg::parse(&pkt).unwrap();
+        assert_eq!(
+            m1.question[0].raw_labels,
+            vec![b"a.b".to_vec(), vec![0xff, 0x01], b"local".to_vec()]
+        );
+        let repacked = m1.pack();
+        let m2 = Msg::parse(&repacked).unwrap();
+        assert_eq!(m2.question[0].raw_labels, m1.question[0].raw_labels);
+    }
+
+    #[test]
+    fn read_rr_rejects_name_exceeding_rdlen() {
+        let mut pkt = vec![
+            0x00, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        pkt.push(0); // owner name "."
+        pkt.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+        pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&2u16.to_be_bytes()); // rdlen = 2
+        pkt.extend_from_slice(&[5, b'a']); // truncated inside rdlen
+        // trailing bytes outside rdlen must not satisfy read_name
+        pkt.extend_from_slice(b"bcde\x00");
+        assert!(Msg::parse(&pkt).is_err());
+    }
 }

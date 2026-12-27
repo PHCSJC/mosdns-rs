@@ -72,9 +72,20 @@ fn strip_comment(s: &str) -> String {
     let mut out = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     let mut prev_space = true;
     for ch in s.chars() {
+        if in_double && escaped {
+            out.push(ch);
+            escaped = false;
+            prev_space = false;
+            continue;
+        }
         match ch {
+            '\\' if in_double => {
+                escaped = true;
+                out.push(ch);
+            }
             '\'' if !in_double => {
                 in_single = !in_single;
                 out.push(ch);
@@ -93,14 +104,82 @@ fn strip_comment(s: &str) -> String {
     out
 }
 
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_flow_map(inner: &str) -> Option<Value> {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut parts: Vec<&str> = Vec::new();
+    for (i, ch) in inner.char_indices() {
+        if in_double && escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '{' | '[' if !in_single && !in_double => depth += 1,
+            '}' | ']' if !in_single && !in_double => depth = depth.saturating_sub(1),
+            ',' if !in_single && !in_double && depth == 0 => {
+                parts.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..]);
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (k, v) = split_key(p)?;
+        pairs.push((k, scalar(&v)));
+    }
+    Some(Value::Map(pairs))
+}
+
 fn scalar(s: &str) -> Value {
     let t = s.trim();
     if t.is_empty() {
         return Value::Null;
     }
-    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
-    {
+    if t.starts_with('{') && t.ends_with('}') && t.len() >= 2 {
+        if let Some(m) = parse_flow_map(&t[1..t.len() - 1]) {
+            return m;
+        }
+    }
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        return Value::Str(unescape_double_quoted(&t[1..t.len() - 1]));
+    }
+    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
         return Value::Str(t[1..t.len() - 1].to_string());
     }
     if t == "true" {
@@ -163,6 +242,12 @@ pub fn parse(text: &str) -> Result<Value, String> {
     }
     let mut idx = 0usize;
     let v = parse_block(&lines, &mut idx, lines[0].indent)?;
+    if idx < lines.len() {
+        return Err(format!(
+            "line {}: unexpected indentation: {}",
+            lines[idx].no, lines[idx].content
+        ));
+    }
     Ok(v)
 }
 
@@ -294,5 +379,32 @@ plugins:
         let seq = plugins[1].get("args").unwrap().as_list().unwrap();
         assert_eq!(seq.len(), 2);
         assert_eq!(seq[1].get("matches").unwrap().as_str().unwrap(), "qtype 12 65");
+    }
+
+    #[test]
+    fn flow_map_and_escaped_quotes() {
+        let s = r#"
+plugins:
+  - tag: srv
+    type: udp_server
+    args: { entry: main, listen: "192.168.21.1:53" }
+  - tag: note
+    type: hosts
+    args:
+      text: "a\"b\\c # not comment"
+"#;
+        let v = parse(s).unwrap();
+        let plugins = v.get("plugins").unwrap().as_list().unwrap();
+        let args = plugins[0].get("args").unwrap();
+        assert_eq!(args.get("entry").unwrap().as_str().unwrap(), "main");
+        assert_eq!(args.get("listen").unwrap().as_str().unwrap(), "192.168.21.1:53");
+        let text = plugins[1].get("args").unwrap().get("text").unwrap().as_str().unwrap();
+        assert_eq!(text, "a\"b\\c # not comment");
+    }
+
+    #[test]
+    fn unexpected_indentation_errors() {
+        let s = "log:\n  level: info\n    bad: 1\n";
+        assert!(parse(s).is_err());
     }
 }

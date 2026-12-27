@@ -132,13 +132,25 @@ pub fn escape_field(s: &str) -> std::borrow::Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn tz_offset_secs() -> i64 {
+    static TZ: OnceLock<i64> = OnceLock::new();
+    *TZ.get_or_init(|| {
+        std::env::var("MOSDNS_RS_TZ_OFFSET_HOURS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|h| (-12..=14).contains(h))
+            .map(|h| h * 3600)
+            .unwrap_or(8 * 3600)
+    })
+}
+
 pub fn now_ms_str() -> String {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = d.as_secs() as i64;
-    // 本机时区 UTC+8
-    let t = secs + 8 * 3600;
+    // 默认 UTC+8，可通过 MOSDNS_RS_TZ_OFFSET_HOURS 覆盖
+    let t = secs + tz_offset_secs();
     let days = t.div_euclid(86400);
     let rem = t.rem_euclid(86400);
     let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
@@ -179,9 +191,16 @@ fn rotate(st: &mut FileState, keep: usize) {
         }
     }
     let _ = std::fs::rename(&base, with_suffix(&base, 1));
-    if let Ok((f, _)) = open_append(&base.to_string_lossy()) {
-        st.f = f;
-        st.size = 0;
+    match open_append(&base.to_string_lossy()) {
+        Ok((f, _)) => {
+            st.f = f;
+            st.size = 0;
+        }
+        Err(e) => {
+            eprintln!("log rotate reopen {} failed: {}", base.display(), e);
+            // 避免后续每一行都反复触发 rotate 冲掉历史轮转文件
+            st.size = 0;
+        }
     }
 }
 

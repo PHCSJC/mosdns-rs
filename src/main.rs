@@ -254,9 +254,9 @@ fn main() {
     }
 
     if let Some((set, cidr)) = ipset_add {
-        let (addr_s, mask_s) = match cidr.split_once('/') {
-            Some((a, m)) => (a, m),
-            None => (cidr.as_str(), "32"),
+        let (addr_s, mask_opt) = match cidr.split_once('/') {
+            Some((a, m)) => (a, Some(m)),
+            None => (cidr.as_str(), None),
         };
         let ip: std::net::IpAddr = match addr_s.parse() {
             Ok(v) => v,
@@ -265,7 +265,17 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let mask: u8 = mask_s.parse().unwrap_or(32);
+        let default_mask: u8 = if ip.is_ipv4() { 32 } else { 128 };
+        let mask: u8 = match mask_opt {
+            Some(m) => match m.parse::<u8>() {
+                Ok(v) if (ip.is_ipv4() && v <= 32) || (ip.is_ipv6() && v <= 128) => v,
+                _ => {
+                    eprintln!("bad prefix mask in {}: {}", cidr, m);
+                    std::process::exit(1);
+                }
+            },
+            None => default_mask,
+        };
         match ipset::add_netlink_only(&set, ip, mask) {
             Ok(()) => {
                 println!("OK netlink add {} {}/{}", set, ip, mask);
@@ -360,22 +370,26 @@ fn main() {
     // 三个 fail_* 子项不配则用默认值（per_min=20 / keep_days=3 / max=200MB）。
     if log::enabled(log::LV_DEBUG) && lfile.is_some() {
         if let Some(d) = fail_dir {
-            let p = std::path::PathBuf::from(&d);
-            faildump::init(p.clone(), fail_per_min, fail_keep_days, fail_max_mb);
-            if faildump::is_enabled() {
-                log::info(format!(
-                    "faildump enabled, dir={} per_min={} keep_days={} max={}MB",
-                    p.display(),
-                    fail_per_min,
-                    fail_keep_days,
-                    fail_max_mb
-                ));
+            if fail_per_min == 0 {
+                log::info("faildump disabled (fail_per_min=0)");
             } else {
-                log::error(format!(
-                    "faildump 目录 {} 不可用（无法创建/写入），启动中止",
-                    p.display()
-                ));
-                std::process::exit(1);
+                let p = std::path::PathBuf::from(&d);
+                faildump::init(p.clone(), fail_per_min, fail_keep_days, fail_max_mb);
+                if faildump::is_enabled() {
+                    log::info(format!(
+                        "faildump enabled, dir={} per_min={} keep_days={} max={}MB",
+                        p.display(),
+                        fail_per_min,
+                        fail_keep_days,
+                        fail_max_mb
+                    ));
+                } else {
+                    log::error(format!(
+                        "faildump 目录 {} 不可用（无法创建/写入），启动中止",
+                        p.display()
+                    ));
+                    std::process::exit(1);
+                }
             }
         }
     }
@@ -733,7 +747,7 @@ fn log_query(ctx: &QCtx, resp: &Msg, proto: &str, wire_len: usize, ms: f64, err:
             header.push_str("\n# attempts:");
             for a in ctx.attempts.iter().take(16) {
                 header.push_str("\n#   ");
-                header.push_str(a);
+                header.push_str(&a.replace(['\r', '\n'], " "));
             }
         }
         faildump::dump(&log::now_ms_str(), qname, qtype, &header, &hex);
@@ -781,6 +795,15 @@ fn handle_udp(sock: Arc<UdpSocket>, data: Vec<u8>, peer: SocketAddr, entry: Arc<
     }
 }
 
+const MAX_TCP_CONNS: usize = 256;
+
+struct TcpConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for TcpConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn serve_tcp(listen: &str, entry: Arc<dyn Exec>) {
     let addr = bind_addr(listen);
     let l = match TcpListener::bind(&addr) {
@@ -791,13 +814,30 @@ fn serve_tcp(listen: &str, entry: Arc<dyn Exec>) {
         }
     };
     log::info(format!("tcp server listening on {}", addr));
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for c in l.incoming() {
         match c {
             Ok(stream) => {
+                let prev = active.fetch_add(1, Ordering::Relaxed);
+                if prev >= MAX_TCP_CONNS {
+                    active.fetch_sub(1, Ordering::Relaxed);
+                    if log::enabled(log::LV_DEBUG) {
+                        log::debug(format!("tcp connection limit {} reached, dropping", MAX_TCP_CONNS));
+                    }
+                    continue;
+                }
+                let guard = TcpConnGuard(active.clone());
                 let entry2 = entry.clone();
-                std::thread::spawn(move || {
-                    handle_tcp_conn(stream, entry2);
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("tcp-conn".to_string())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let _g = guard;
+                        handle_tcp_conn(stream, entry2);
+                    });
+                if let Err(e) = spawned {
+                    log::warn(format!("tcp spawn failed: {}", e));
+                }
             }
             Err(e) => log::warn(format!("tcp accept error: {}", e)),
         }
@@ -837,7 +877,19 @@ fn handle_tcp_conn(mut s: TcpStream, entry: Arc<dyn Exec>) {
         let mut resp = match (err.is_ok(), ctx.r.take()) {
             (true, Some(r)) => r,
             (true, None) => q.set_reply(RCODE_REFUSED),
-            (false, _) => q.set_reply(RCODE_SERVFAIL),
+            (false, _) => {
+                let bad_qname = q
+                    .question
+                    .first()
+                    .map(|x| x.name.clone())
+                    .unwrap_or_default();
+                log::warn(format!(
+                    "entry error for {} (tcp): {}",
+                    log::escape_field(&bad_qname),
+                    err.err().unwrap_or_default()
+                ));
+                q.set_reply(RCODE_SERVFAIL)
+            }
         };
         resp.flags |= FLAG_RA;
         let bytes = resp.pack();

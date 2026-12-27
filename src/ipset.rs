@@ -11,7 +11,8 @@
 //! 任何失败都会退回外部 `ipset` 命令（并记一次 WARN），保证兼容性。
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::log;
 
@@ -44,15 +45,34 @@ const IPSET_ATTR_CADT_LINENO: u16 = 9;
 /// 内核 `IPSET_ERR_EXIST`（4096 + 7），取负作为 netlink 错误码
 const IPSET_ERR_EXIST: i32 = -(4096 + 7);
 
+const SOL_SOCKET: i32 = 1;
+const SO_RCVTIMEO: i32 = 20;
+const NETLINK_RETRY_SECS: u64 = 60;
+
+#[repr(C)]
+struct Timeval {
+    tv_sec: std::os::raw::c_long,
+    tv_usec: std::os::raw::c_long,
+}
+
 extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
     fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+    fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const u8, optlen: u32) -> i32;
     fn close(fd: i32) -> i32;
 }
 
-static FALLBACK: AtomicBool = AtomicBool::new(false);
+static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
+static NETLINK_RETRY_AT: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU32 = AtomicU32::new(1);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 fn align4(v: &mut Vec<u8>) {
     while v.len() % 4 != 0 {
@@ -133,6 +153,17 @@ fn netlink_add(set: &str, ip: IpAddr, mask: u8) -> Result<(), String> {
         if fd < 0 {
             return Err(format!("netlink socket: errno {}", std::io::Error::last_os_error()));
         }
+        let tv = Timeval {
+            tv_sec: 2,
+            tv_usec: 0,
+        };
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            (&tv as *const Timeval).cast(),
+            std::mem::size_of::<Timeval>() as u32,
+        );
         let n = send(fd, msg.as_ptr(), msg.len(), 0);
         if n < 0 {
             let e = std::io::Error::last_os_error();
@@ -186,17 +217,25 @@ fn cmd_add(set: &str, ip: &str, mask: u8) -> Result<(), String> {
     Ok(())
 }
 
-/// 往集合里加一条（自动选 v4/v6 属性），失败时回退外部命令。
+/// 往集合里加一条（自动选 v4/v6 属性），失败时临时回退外部命令（60s 后自动重试 netlink）。
 pub fn add(set: &str, ip: IpAddr, mask: u8) -> Result<(), String> {
-    if !FALLBACK.load(Ordering::Relaxed) {
+    let now = now_secs();
+    let retry_at = NETLINK_RETRY_AT.load(Ordering::Relaxed);
+    if retry_at == 0 || now >= retry_at {
         match netlink_add(set, ip, mask) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if retry_at != 0 {
+                    NETLINK_RETRY_AT.store(0, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
             Err(e) => {
-                // 只提醒一次，之后这进程生命周期内都用外部命令，避免每次都失败重试
-                if !FALLBACK.swap(true, Ordering::Relaxed) {
+                // 仅在退避窗口内回退外部命令，避免单次瞬时故障导致进程生命周期永久降级。
+                NETLINK_RETRY_AT.store(now.saturating_add(NETLINK_RETRY_SECS), Ordering::Relaxed);
+                if !FALLBACK_WARNED.swap(true, Ordering::Relaxed) {
                     log::warn(format!(
-                        "ipset 走 netlink 失败，回退外部命令（后续不再尝试 netlink）：{}",
-                        e
+                        "ipset 走 netlink 失败，临时回退外部命令（{}s 后重试 netlink）：{}",
+                        NETLINK_RETRY_SECS, e
                     ));
                 }
             }

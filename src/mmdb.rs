@@ -141,9 +141,15 @@ impl Mmdb {
         m.record_size = m.meta.record_size;
         m.ip_version = m.meta.ip_version;
         m.node_bytes = (m.record_size as usize) / 4;
-        m.tree_size = m.node_count * m.node_bytes;
+        m.tree_size = m
+            .node_count
+            .checked_mul(m.node_bytes)
+            .ok_or("corrupted mmdb (tree size overflow)")?;
         // search tree 之后是 16 字节的 data section 分隔符
-        m.data_start = m.tree_size + 16;
+        m.data_start = m
+            .tree_size
+            .checked_add(16)
+            .ok_or("corrupted mmdb (data start overflow)")?;
         if m.data_start > meta_start {
             return Err("corrupted mmdb (data section beyond metadata)".to_string());
         }
@@ -196,6 +202,13 @@ impl Mmdb {
     }
 
     pub fn decode(&self, off: usize, base: usize) -> Result<(Value, usize), String> {
+        self.decode_depth(off, base, 0)
+    }
+
+    fn decode_depth(&self, off: usize, base: usize, depth: usize) -> Result<(Value, usize), String> {
+        if depth > 32 {
+            return Err("mmdb decode recursion limit exceeded".to_string());
+        }
         let b0 = self.byte(off)?;
         let typ = b0 >> 5;
         if typ == 1 {
@@ -227,15 +240,29 @@ impl Mmdb {
                     off + 5,
                 ),
             };
-            let (v, _) = self.decode(base + ptr, base)?;
+            let target = base.checked_add(ptr).ok_or("mmdb pointer overflow")?;
+            let (v, _) = self.decode_depth(target, base, depth + 1)?;
             return Ok((v, np));
         }
 
         let (typ, size, mut p) = self.ctrl(off)?;
+        let limit = if off < self.meta_start {
+            self.meta_start.min(self.buf.len())
+        } else {
+            self.buf.len()
+        };
         let v = match typ {
             2 => {
-                let s = String::from_utf8_lossy(&self.buf[p..p + size]).into_owned();
-                p += size;
+                let end = p.checked_add(size).ok_or("mmdb string overflow")?;
+                if end > limit {
+                    return Err("mmdb string out of range".to_string());
+                }
+                let slice = self
+                    .buf
+                    .get(p..end)
+                    .ok_or("mmdb string out of range")?;
+                let s = String::from_utf8_lossy(slice).into_owned();
+                p = end;
                 Value::Str(s)
             }
             3 => {
@@ -243,48 +270,63 @@ impl Mmdb {
                 for i in 0..size.min(8) {
                     b[i] = self.byte(p + i)?;
                 }
-                p += size;
+                p = p.checked_add(size).ok_or("mmdb double overflow")?;
                 Value::Double(f64::from_be_bytes(b))
             }
             4 => {
-                let v = self.buf[p..p + size].to_vec();
-                p += size;
+                let end = p.checked_add(size).ok_or("mmdb bytes overflow")?;
+                if end > limit {
+                    return Err("mmdb bytes out of range".to_string());
+                }
+                let slice = self
+                    .buf
+                    .get(p..end)
+                    .ok_or("mmdb bytes out of range")?;
+                let v = slice.to_vec();
+                p = end;
                 Value::Bytes(v)
             }
             5 | 6 | 9 | 10 => {
                 let v = self.be(p, size)?;
-                p += size;
+                p = p.checked_add(size).ok_or("mmdb uint overflow")?;
                 Value::Uint(v)
             }
             7 => {
-                let mut m = Vec::with_capacity(size);
+                let mut m = Vec::with_capacity(size.min(1024));
                 for _ in 0..size {
-                    let (k, np) = self.decode(p, base)?;
+                    let (k, np) = self.decode_depth(p, base, depth + 1)?;
                     let key = match k {
                         Value::Str(s) => s,
                         other => format!("{:?}", other),
                     };
-                    let (val, np2) = self.decode(np, base)?;
+                    let (val, np2) = self.decode_depth(np, base, depth + 1)?;
                     m.push((key, val));
                     p = np2;
                 }
                 Value::Map(m)
             }
             8 => {
-                let raw = self.be(p, size)? as u64;
-                p += size;
-                let bits = size * 8;
-                let v = if bits < 64 && (raw >> (bits - 1)) & 1 == 1 {
-                    ((raw as i64) - (1i64 << bits)) as i64
+                if size == 0 {
+                    Value::Int(0)
                 } else {
-                    raw as i64
-                };
-                Value::Int(v)
+                    if size > 8 {
+                        return Err(format!("mmdb signed int too large: {} bytes", size));
+                    }
+                    let raw = self.be(p, size)? as u64;
+                    p = p.checked_add(size).ok_or("mmdb int overflow")?;
+                    let bits = size * 8;
+                    let v = if bits < 64 && (raw >> (bits - 1)) & 1 == 1 {
+                        (raw as i64).wrapping_sub(1i64 << bits)
+                    } else {
+                        raw as i64
+                    };
+                    Value::Int(v)
+                }
             }
             11 => {
-                let mut arr = Vec::with_capacity(size);
+                let mut arr = Vec::with_capacity(size.min(1024));
                 for _ in 0..size {
-                    let (v, np) = self.decode(p, base)?;
+                    let (v, np) = self.decode_depth(p, base, depth + 1)?;
                     arr.push(v);
                     p = np;
                 }
@@ -300,7 +342,7 @@ impl Mmdb {
                 for i in 0..size.min(4) {
                     b[i] = self.byte(p + i)?;
                 }
-                p += size;
+                p = p.checked_add(size).ok_or("mmdb float overflow")?;
                 Value::Float(f32::from_be_bytes(b))
             }
             other => return Err(format!("unsupported mmdb data type {}", other)),
@@ -392,18 +434,38 @@ impl Mmdb {
 
     /// 就地查找某个 IP 的记录（用于校验/调试）。
     pub fn lookup(&self, ip: std::net::IpAddr) -> Result<Option<Value>, String> {
-        let (mut node, bits, val) = match ip {
+        match ip {
             std::net::IpAddr::V4(v4) => {
-                // v6 库中 v4 位于 ::ffff:0:0/96 或 ::/96
-                let mut n = 0usize;
-                for _ in 0..96 {
-                    let (l, _r) = self.node(n)?;
-                    n = l;
+                let v = u32::from(v4) as u128;
+                if self.ip_version == 4 {
+                    return self.lookup_bits(0, 0, 32, v);
                 }
-                (n, 32u32, u32::from(v4) as u128)
+                // v6 库中 v4 优先位于 ::ffff:0:0/96，其次兼容 ::/96
+                if let Some(val) = self.lookup_bits(96, 0xffffu128, 32, v)? {
+                    return Ok(Some(val));
+                }
+                self.lookup_bits(96, 0, 32, v)
             }
-            std::net::IpAddr::V6(v6) => (0usize, 128u32, u128::from(v6)),
-        };
+            std::net::IpAddr::V6(v6) => self.lookup_bits(0, 0, 128, u128::from(v6)),
+        }
+    }
+
+    fn lookup_bits(
+        &self,
+        prefix_bits: u32,
+        prefix_val: u128,
+        bits: u32,
+        val: u128,
+    ) -> Result<Option<Value>, String> {
+        let mut node = 0usize;
+        for i in 0..prefix_bits {
+            if node >= self.node_count {
+                break;
+            }
+            let bit = (prefix_val >> (prefix_bits - 1 - i)) & 1;
+            let (l, r) = self.node(node)?;
+            node = if bit == 1 { r } else { l };
+        }
         for i in 0..bits {
             if node >= self.node_count {
                 break;
@@ -656,5 +718,48 @@ pub fn is_mmdb_file(path: &str) -> bool {
             }
         }
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_mmdb(data: Vec<u8>) -> Mmdb {
+        let mut buf = vec![0u8; 16]; // 16-byte separator
+        buf.extend_from_slice(&data);
+        let meta_start = buf.len();
+        buf.extend_from_slice(MARKER);
+        Mmdb {
+            buf,
+            node_count: 0,
+            record_size: 24,
+            ip_version: 6,
+            tree_size: 0,
+            data_start: 16,
+            meta_start,
+            node_bytes: 6,
+            meta: Meta::default(),
+        }
+    }
+
+    #[test]
+    fn decode_int_size_zero_is_zero() {
+        // extended type: b0 = 0b000_00000 (type 0, size 0), next byte = 1 (1 + 7 = 8 = int32)
+        let db = dummy_mmdb(vec![0x00, 0x01]);
+        let (val, next) = db.decode(16, 16).unwrap();
+        assert!(matches!(val, Value::Int(0)));
+        assert_eq!(next, 18);
+    }
+
+    #[test]
+    fn decode_truncated_str_and_cyclic_ptr_error() {
+        // UTF-8 string (type 2) claiming length 10 with only 2 bytes present
+        let db1 = dummy_mmdb(vec![(2 << 5) | 10, b'h', b'i']);
+        assert!(db1.decode(16, 16).is_err());
+
+        // Self-referential pointer (type 1, ps=0, offset=0 -> points back to base + 0)
+        let db2 = dummy_mmdb(vec![0x20, 0x00]);
+        assert!(db2.decode(16, 16).is_err());
     }
 }

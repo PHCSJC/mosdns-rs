@@ -10,25 +10,27 @@
 //! - SNI/证书校验名默认取 addr 里的主机名，可用 `server_name` 覆盖（addr 写 IP 时很有用）。
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::dns::Msg;
 use crate::log;
+use crate::resolve;
 
 const DOQ_ALPN: &[u8] = b"doq";
-const RESOLVE_TTL: Duration = Duration::from_secs(3600);
 
 pub struct DoqUpstream {
     pub host: String,
     pub port: u16,
     pub server_name: String,
-    bootstrap: Option<String>,
-    endpoint: quinn::Endpoint,
+    client_cfg: quinn::ClientConfig,
+    endpoint_v4: Mutex<Option<quinn::Endpoint>>,
+    endpoint_v6: Mutex<Option<quinn::Endpoint>>,
     rt: tokio::runtime::Runtime,
-    conn: Mutex<Option<quinn::Connection>>,
-    /// (候选地址列表, 上次成功的下标, 解析时间)
-    resolved: Mutex<Option<(Vec<SocketAddr>, usize, Instant)>>,
+    conn: Mutex<Option<(u64, quinn::Connection)>>,
+    next_conn_id: AtomicU64,
+    picker: resolve::AddrPicker,
 }
 
 impl DoqUpstream {
@@ -68,110 +70,87 @@ impl DoqUpstream {
         }
         client_cfg.transport_config(Arc::new(tc));
 
-        let _guard = rt.enter();
-        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())
-            .map_err(|e| format!("doq endpoint: {}", e))?;
-        endpoint.set_default_client_config(client_cfg);
-        drop(_guard);
-
         Ok(Arc::new(DoqUpstream {
             host: host.to_string(),
             port,
             server_name: sn,
-            bootstrap: bootstrap.map(|s| s.to_string()),
-            endpoint,
+            client_cfg,
+            endpoint_v4: Mutex::new(None),
+            endpoint_v6: Mutex::new(None),
             rt,
             conn: Mutex::new(None),
-            resolved: Mutex::new(None),
+            next_conn_id: AtomicU64::new(0),
+            picker: resolve::AddrPicker::new(host, port, bootstrap),
         }))
+    }
+
+    fn endpoint_for(&self, sa: SocketAddr) -> Result<quinn::Endpoint, String> {
+        let (slot, bind) = if sa.is_ipv4() {
+            (&self.endpoint_v4, "0.0.0.0:0")
+        } else {
+            (&self.endpoint_v6, "[::]:0")
+        };
+        let mut g = slot
+            .lock()
+            .map_err(|_| "doq endpoint lock poisoned".to_string())?;
+        if let Some(ep) = g.as_ref() {
+            return Ok(ep.clone());
+        }
+        let _guard = self.rt.enter();
+        let mut endpoint = quinn::Endpoint::client(bind.parse().unwrap())
+            .map_err(|e| format!("doq endpoint {}: {}", bind, e))?;
+        endpoint.set_default_client_config(self.client_cfg.clone());
+        drop(_guard);
+        *g = Some(endpoint.clone());
+        Ok(endpoint)
     }
 
     pub fn addr_desc(&self) -> String {
         format!("quic://{}:{}", self.host, self.port)
     }
 
-    /// 解析上游的**全部**候选地址（带 1 小时缓存）。
-    /// 返回 (地址列表, 上次成功的下标)。
-    fn resolve(&self, timeout: Duration) -> Result<(Vec<SocketAddr>, usize), String> {
-        if let Ok(ip) = self.host.parse::<std::net::IpAddr>() {
-            return Ok((vec![SocketAddr::new(ip, self.port)], 0));
+    fn invalidate_conn(&self, failed_id: u64) {
+        if let Ok(mut g) = self.conn.lock() {
+            if g.as_ref().map(|(id, _)| *id == failed_id).unwrap_or(false) {
+                *g = None;
+            }
         }
-        {
-            let g = self.resolved.lock().unwrap();
-            if let Some((addrs, idx, t)) = g.as_ref() {
-                if t.elapsed() < RESOLVE_TTL {
-                    return Ok((addrs.clone(), *idx));
+    }
+
+    async fn connection(&self, deadline: Instant) -> Result<(u64, quinn::Connection), String> {
+        if let Ok(g) = self.conn.lock() {
+            if let Some((id, c)) = g.as_ref() {
+                if c.close_reason().is_none() {
+                    return Ok((*id, c.clone()));
                 }
             }
         }
-        let addrs =
-            crate::resolve::resolve_all(&self.host, self.port, self.bootstrap.as_deref(), timeout)?;
-        log::debug(format!(
-            "doq resolved {} -> {}",
-            self.host,
-            addrs
-                .iter()
-                .map(|a| a.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
-        *self.resolved.lock().unwrap() = Some((addrs.clone(), 0, Instant::now()));
-        Ok((addrs, 0))
-    }
-
-    /// 记录"这个下标可用"，下次优先用它
-    fn mark_good(&self, idx: usize) {
-        let mut g = self.resolved.lock().unwrap();
-        if let Some((addrs, cur, _)) = g.as_mut() {
-            if *cur != idx && idx < addrs.len() {
-                *cur = idx;
-            }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("doq timeout".to_string());
         }
-    }
-
-    /// 某个地址失败了：如果它正好是"首选"，下次就从下一个开始试（别每次都白等它）
-    fn mark_bad(&self, idx: usize) {
-        let mut g = self.resolved.lock().unwrap();
-        if let Some((addrs, cur, _)) = g.as_mut() {
-            if *cur == idx && addrs.len() > 1 {
-                *cur = (idx + 1) % addrs.len();
-            }
-        }
-    }
-
-    /// 全部地址都失败 → 丢掉缓存，下次重新解析（DNS 可能已经换序）
-    fn invalidate(&self) {
-        *self.resolved.lock().unwrap() = None;
-    }
-
-    async fn connection(&self, timeout: Duration) -> Result<quinn::Connection, String> {
-        if let Some(c) = self.conn.lock().unwrap().as_ref() {
-            if c.close_reason().is_none() {
-                return Ok(c.clone());
-            }
-        }
-        let (addrs, start) = self.resolve(timeout)?;
-        let total = addrs.len();
-        let begin = Instant::now();
+        let cands = self.picker.candidates(left)?;
+        let total = cands.len();
         let mut last_err = String::from("doq: no address");
-        for k in 0..total {
-            let i = (start + k) % total;
-            let sa = addrs[i];
-            // 剩余预算里给每个候选分一份：至少 1s，最多 3s
-            let left = timeout.saturating_sub(begin.elapsed());
+        for (k, (idx, sa)) in cands.iter().enumerate() {
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            let per = (left / (total - k) as u32).clamp(
-                Duration::from_secs(1),
-                Duration::from_secs(3),
-            );
-            match self.endpoint.connect(sa, &self.server_name) {
+            // 剩余预算里给每个候选分一份：最多 3s，且不超过剩余时间
+            let per = (left / (total - k) as u32)
+                .clamp(Duration::from_secs(1), Duration::from_secs(3))
+                .min(left);
+            let endpoint = self.endpoint_for(*sa)?;
+            match endpoint.connect(*sa, &self.server_name) {
                 Ok(connecting) => match tokio::time::timeout(per, connecting).await {
                     Ok(Ok(conn)) => {
-                        self.mark_good(i);
-                        *self.conn.lock().unwrap() = Some(conn.clone());
-                        return Ok(conn);
+                        self.picker.mark_good(*idx);
+                        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Ok(mut g) = self.conn.lock() {
+                            *g = Some((id, conn.clone()));
+                        }
+                        return Ok((id, conn));
                     }
                     Ok(Err(e)) => {
                         last_err = format!("doq handshake {} ({}): {}", sa, self.server_name, e)
@@ -183,7 +162,7 @@ impl DoqUpstream {
                 },
                 Err(e) => last_err = format!("doq connect {}: {}", sa, e),
             }
-            self.mark_bad(i);
+            self.picker.mark_bad(*idx);
             if crate::log::enabled(crate::log::LV_DEBUG) {
                 log::debug(format!(
                     "doq {} 失败，换下一个地址（{}/{}）",
@@ -194,7 +173,7 @@ impl DoqUpstream {
             }
         }
         // 全挂了：清缓存，下次重新解析拿新顺序
-        self.invalidate();
+        self.picker.invalidate();
         Err(last_err)
     }
 
@@ -205,25 +184,47 @@ impl DoqUpstream {
         if bytes.len() > 65533 {
             return Err("doq query too large".to_string());
         }
+        let deadline = Instant::now() + timeout;
+        let rem = || deadline.saturating_duration_since(Instant::now());
         let resp = self.rt.block_on(async {
-            let conn = self.connection(timeout).await?;
-            let (mut send, mut recv) = tokio::time::timeout(timeout, conn.open_bi())
-                .await
-                .map_err(|_| "doq open_bi timeout".to_string())?
-                .map_err(|e| format!("doq open_bi: {}", e))?;
-            let mut framed = Vec::with_capacity(bytes.len() + 2);
-            framed.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-            framed.extend_from_slice(&bytes);
-            tokio::time::timeout(timeout, send.write_all(&framed))
-                .await
-                .map_err(|_| "doq write timeout".to_string())?
-                .map_err(|e| format!("doq write: {}", e))?;
-            let _ = send.finish();
-            let body = tokio::time::timeout(timeout, recv.read_to_end(65535))
-                .await
-                .map_err(|_| "doq read timeout".to_string())?
-                .map_err(|e| format!("doq read: {}", e))?;
-            Ok::<Vec<u8>, String>(body)
+            let (conn_id, conn) = self.connection(deadline).await?;
+            let res: Result<Vec<u8>, String> = async {
+                let left = rem();
+                if left.is_zero() {
+                    return Err("doq open_bi timeout".to_string());
+                }
+                let (mut send, mut recv) = tokio::time::timeout(left, conn.open_bi())
+                    .await
+                    .map_err(|_| "doq open_bi timeout".to_string())?
+                    .map_err(|e| format!("doq open_bi: {}", e))?;
+                let mut framed = Vec::with_capacity(bytes.len() + 2);
+                framed.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                framed.extend_from_slice(&bytes);
+                let left = rem();
+                if left.is_zero() {
+                    return Err("doq write timeout".to_string());
+                }
+                tokio::time::timeout(left, send.write_all(&framed))
+                    .await
+                    .map_err(|_| "doq write timeout".to_string())?
+                    .map_err(|e| format!("doq write: {}", e))?;
+                let _ = send.finish();
+                let left = rem();
+                if left.is_zero() {
+                    return Err("doq read timeout".to_string());
+                }
+                // RFC 9250: 2 字节长度前缀 + 最大 65535 字节 DNS 报文 = 65537 字节
+                let body = tokio::time::timeout(left, recv.read_to_end(65537))
+                    .await
+                    .map_err(|_| "doq read timeout".to_string())?
+                    .map_err(|e| format!("doq read: {}", e))?;
+                Ok(body)
+            }
+            .await;
+            if res.is_err() {
+                self.invalidate_conn(conn_id);
+            }
+            res
         })?;
 
         if resp.len() < 14 {
