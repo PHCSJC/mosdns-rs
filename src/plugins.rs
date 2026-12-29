@@ -132,9 +132,10 @@ fn msg_key(q: &Msg) -> Option<Vec<u8>> {
         bits |= 4;
     }
     let qq = &q.question[0];
-    let mut key = Vec::with_capacity(5 + qq.name.len());
+    let mut key = Vec::with_capacity(7 + qq.name.len());
     key.push(bits);
     key.extend_from_slice(&qq.qtype.to_be_bytes());
+    key.extend_from_slice(&qq.qclass.to_be_bytes());
     // RFC 1035: DNS 域名大小写不敏感；若存在原始 wire label 则直接按字节做 ASCII 小写，
     // 既保证 cache key 大小写一致，也避免 non-UTF8 字节有损替换带来的碰撞。
     if !qq.raw_labels.is_empty() {
@@ -238,7 +239,7 @@ impl Cache {
                     let t = min_ttl.min(300);
                     (t, t)
                 } else if self.lazy_ttl > 0 {
-                    (min_ttl, self.lazy_ttl as u64)
+                    (min_ttl, min_ttl.max(self.lazy_ttl as u64))
                 } else {
                     (min_ttl, min_ttl)
                 }
@@ -485,6 +486,9 @@ impl RExec for Redirect {
         ctx.q.question[0].name = target.clone();
         ctx.q.question[0].raw_labels.clear();
         let r = next.exec_next(ctx);
+        // 无论下游成功与否，均恢复原始请求域名与 wire label（保证错误回包/日志/faildump 一致）
+        ctx.q.question[0].name = org_name.clone();
+        ctx.q.question[0].raw_labels = org_raw_labels.clone();
         if let Some(resp) = ctx.r.as_mut() {
             for q in resp.question.iter_mut() {
                 if q.name.eq_ignore_ascii_case(&target) {
@@ -1166,10 +1170,16 @@ impl IpSetExec {
             let mask: u8 = ss[2].parse().map_err(|_| "invalid mask".to_string())?;
             match ss[1] {
                 "inet" => {
+                    if mask > 32 {
+                        return Err(format!("invalid ipv4 mask {} in [{}]", mask, a));
+                    }
                     e.set4 = Some(ss[0].to_string());
                     e.mask4 = if mask == 0 { 24 } else { mask };
                 }
                 "inet6" => {
+                    if mask > 128 {
+                        return Err(format!("invalid ipv6 mask {} in [{}]", mask, a));
+                    }
                     e.set6 = Some(ss[0].to_string());
                     e.mask6 = if mask == 0 { 32 } else { mask };
                 }
@@ -1207,7 +1217,9 @@ impl Exec for IpSetExec {
             ctx.note_f(|| format!("ipset({})", jobs.len()));
         }
         for (set, ip, mask) in jobs {
-            crate::ipset::add(&set, ip, mask)?;
+            if let Err(e) = crate::ipset::add(&set, ip, mask) {
+                log::warn(format!("ipset add {} {}/{} failed: {}", set, ip, mask, e));
+            }
         }
         Ok(())
     }
@@ -1411,7 +1423,11 @@ impl RExec for PreferIpv4 {
                 let mut c = ref_ctx;
                 let e = next.exec_next(&mut c);
                 let has = match (e, c.r.as_ref()) {
-                    (Ok(()), Some(m)) => Some(m.has_rr(TYPE_A)),
+                    (Ok(()), Some(m))
+                        if m.rcode() == RCODE_NOERROR || m.rcode() == RCODE_NXDOMAIN =>
+                    {
+                        Some(m.has_rr(TYPE_A))
+                    }
                     _ => None,
                 };
                 let _ = tx_ref.send(PreferEv::Ref(has));
@@ -1456,10 +1472,12 @@ impl RExec for PreferIpv4 {
                     }
                     None => {
                         let waited = org_done_at.map(|t| t.elapsed()).unwrap_or_default();
-                        if waited >= Duration::from_millis(500) {
+                        if waited >= Duration::from_millis(500) || Instant::now() >= deadline {
                             let (e, r, trace, tries, attempts) = org_res.take().unwrap();
                             apply_branch(ctx, r, trace, tries, attempts);
-                            ctx.note("prefer_v4(pass,no-ref)");
+                            if e.is_ok() {
+                                ctx.note("prefer_v4(pass,no-ref)");
+                            }
                             return e;
                         }
                     }
@@ -1468,6 +1486,13 @@ impl RExec for PreferIpv4 {
             }
             let now = Instant::now();
             if now >= deadline {
+                if let Some((e, r, trace, tries, attempts)) = org_res.take() {
+                    apply_branch(ctx, r, trace, tries, attempts);
+                    if e.is_ok() {
+                        ctx.note("prefer_v4(pass,no-ref)");
+                    }
+                    return e;
+                }
                 return Err("prefer_ipv4: deadline exceeded".to_string());
             }
             let mut wait = deadline.saturating_duration_since(now);
@@ -1533,7 +1558,6 @@ impl Exec for Fallback {
 
         let (tx_p, tx_s) = (tx.clone(), tx.clone());
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        let (fail_tx, _fail_rx) = mpsc::channel::<()>();
         let prim = self.primary.clone();
         let sec = self.secondary.clone();
         let threshold = self.threshold;
@@ -1549,7 +1573,7 @@ impl Exec for Fallback {
                         let _ = tx_p.send(Some((r, c.trace, c.tries, c.attempts)));
                     }
                     _ => {
-                        let _ = fail_tx.send(());
+                        drop(done_tx);
                         let _ = tx_p.send(None);
                     }
                 }
@@ -1983,5 +2007,142 @@ mod tests {
             "should exit right after MAX_WAVES when nothing is in flight, took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn msg_key_distinguishes_qclass() {
+        let mk = |qc: u16| {
+            let mut m = Msg::new();
+            m.question.push(Question {
+                name: "version.bind.".to_string(),
+                raw_labels: Vec::new(),
+                qtype: 16,
+                qclass: qc,
+            });
+            msg_key(&m).unwrap()
+        };
+        assert_ne!(mk(1), mk(3));
+    }
+
+    #[test]
+    fn ipset_exec_rejects_out_of_range_masks() {
+        assert!(IpSetExec::parse("gfwlist,inet,24").is_ok());
+        assert!(IpSetExec::parse("gfwlist6,inet6,64").is_ok());
+        assert!(IpSetExec::parse("gfwlist,inet,33").is_err());
+        assert!(IpSetExec::parse("gfwlist6,inet6,129").is_err());
+    }
+
+    struct FailExec;
+    impl Exec for FailExec {
+        fn exec(&self, _ctx: &mut QCtx) -> Res {
+            Err("boom".to_string())
+        }
+    }
+
+    #[test]
+    fn redirect_restores_original_question_on_error() {
+        let mut map = RedirectMap::default();
+        map.add_rule("orig.test target.test").unwrap();
+        let redir = Redirect { map };
+        let mut q = Msg::new();
+        q.id = 7;
+        q.question.push(Question {
+            name: "orig.test.".to_string(),
+            raw_labels: vec![b"orig".to_vec(), b"test".to_vec()],
+            qtype: TYPE_A,
+            qclass: CLASS_IN,
+        });
+        let mut ctx = QCtx::new(q, None);
+        let chain = Arc::new(vec![ChainNode {
+            matches: vec![],
+            exec: ExecKind::Plain(Arc::new(FailExec)),
+        }]);
+        let res = redir.exec(&mut ctx, &Walker::start(chain));
+        assert!(res.is_err());
+        assert_eq!(ctx.q.question[0].name, "orig.test.");
+        assert_eq!(
+            ctx.q.question[0].raw_labels,
+            vec![b"orig".to_vec(), b"test".to_vec()]
+        );
+    }
+
+    struct RefServfailThenOrgOk;
+    impl Exec for RefServfailThenOrgOk {
+        fn exec(&self, ctx: &mut QCtx) -> Res {
+            if ctx.q.question[0].qtype == TYPE_A {
+                ctx.set_resp(ctx.q.set_reply(RCODE_SERVFAIL));
+            } else {
+                ctx.set_resp(ctx.q.set_reply(RCODE_NOERROR));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn prefer_ipv4_does_not_cache_servfail_ref_response() {
+        let p = PreferIpv4::new(false);
+        let mut q = Msg::new();
+        q.id = 1;
+        q.question.push(Question {
+            name: "flaky.test.".to_string(),
+            raw_labels: Vec::new(),
+            qtype: TYPE_AAAA,
+            qclass: CLASS_IN,
+        });
+        let mut ctx = QCtx::new(q, None);
+        let chain = Arc::new(vec![ChainNode {
+            matches: vec![],
+            exec: ExecKind::Plain(Arc::new(RefServfailThenOrgOk)),
+        }]);
+        p.exec(&mut ctx, &Walker::start(chain)).unwrap();
+        assert!(p.cache_get("flaky.test").is_none());
+        assert!(ctx
+            .trace
+            .as_deref()
+            .unwrap_or("")
+            .contains("prefer_v4(pass,ref-err)"));
+    }
+
+    struct SlowRefOrgOk;
+    impl Exec for SlowRefOrgOk {
+        fn exec(&self, ctx: &mut QCtx) -> Res {
+            if ctx.q.question[0].qtype == TYPE_A {
+                std::thread::sleep(Duration::from_millis(400));
+                ctx.set_resp(ctx.q.set_reply(RCODE_NOERROR));
+            } else {
+                let mut r = ctx.q.set_reply(RCODE_NOERROR);
+                r.answer.push(RR {
+                    name: "slowref.test.".to_string(),
+                    rtype: TYPE_AAAA,
+                    class: CLASS_IN,
+                    ttl: 60,
+                    rdata: RData::Aaaa("2001:db8::1".parse().unwrap()),
+                });
+                ctx.set_resp(r);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn prefer_ipv4_preserves_org_response_at_deadline() {
+        let p = PreferIpv4::new(false);
+        let mut q = Msg::new();
+        q.id = 2;
+        q.question.push(Question {
+            name: "slowref.test.".to_string(),
+            raw_labels: Vec::new(),
+            qtype: TYPE_AAAA,
+            qclass: CLASS_IN,
+        });
+        let mut ctx = QCtx::new(q, None);
+        ctx.deadline = Instant::now() + Duration::from_millis(120);
+        let chain = Arc::new(vec![ChainNode {
+            matches: vec![],
+            exec: ExecKind::Plain(Arc::new(SlowRefOrgOk)),
+        }]);
+        let res = p.exec(&mut ctx, &Walker::start(chain));
+        assert!(res.is_ok(), "must preserve org AAAA response: {:?}", res);
+        assert_eq!(ctx.r.as_ref().unwrap().answer.len(), 1);
     }
 }

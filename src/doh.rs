@@ -39,6 +39,7 @@ const MAX_BACKOFF_SHIFT: u32 = 5;
 /// 退避等级清零的“健康观察期”：最后一次应用层失败之后必须持续这么久没有新失败，
 /// 成功响应才能把 level 清零。避免间歇限流时一两个成功就把 429 永远困在 level 1。
 const HEALTHY_RESET_AFTER_SECS: u64 = 10;
+const MAX_DNS_MSG_SIZE: usize = 65535;
 
 pub struct DohUpstream {
     pub host: String,
@@ -90,10 +91,12 @@ struct BackoffState {
 }
 
 /// exchange 的错误分成两类：HTTP 状态码是完整响应，连接仍然健康；其它才是传输层问题。
+/// 单条流超时也未必表示底层 h2 连接损坏（例如单域名上游递归慢），不拆共享连接。
 struct DohFailure {
     msg: String,
     http_status: Option<u16>,
     retry_after: Option<Duration>,
+    invalidate_conn: bool,
 }
 
 impl DohFailure {
@@ -102,6 +105,16 @@ impl DohFailure {
             msg,
             http_status: None,
             retry_after: None,
+            invalidate_conn: true,
+        }
+    }
+
+    fn stream_timeout(msg: String) -> DohFailure {
+        DohFailure {
+            msg,
+            http_status: None,
+            retry_after: None,
+            invalidate_conn: false,
         }
     }
 }
@@ -127,7 +140,10 @@ fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
         .to_str()
         .ok()?
         .trim();
-    s.parse::<u64>().ok().map(Duration::from_secs)
+    s.parse::<u64>()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
 }
 
 /// level：连续失败轮次，从 1 开始。退避随连续失败轮次翻倍，成功即清零。
@@ -534,10 +550,12 @@ impl DohUpstream {
                         return Err(ret);
                     }
 
-                    // 传输/协议错误：只失效实际出错的那条连接，再按原策略重试一次。
+                    // 传输/协议错误：仅当判定连接可能损坏时才失效该条连接；单流超时不拆共享 h2。
                     self.stat_transport_err.fetch_add(1, Ordering::Relaxed);
                     let msg = e.msg;
-                    self.invalidate_client(conn_id);
+                    if e.invalidate_conn {
+                        self.invalidate_client(conn_id);
+                    }
                     if attempt == 1 {
                         return Err(msg);
                     }
@@ -585,11 +603,11 @@ impl DohUpstream {
 
         let left = rem();
         if left.is_zero() {
-            return Err(DohFailure::other("doh response timeout".to_string()));
+            return Err(DohFailure::stream_timeout("doh response timeout".to_string()));
         }
         let resp = tokio::time::timeout(left, resp)
             .await
-            .map_err(|_| DohFailure::other("doh response timeout".to_string()))?
+            .map_err(|_| DohFailure::stream_timeout("doh response timeout".to_string()))?
             .map_err(|e| DohFailure::other(format!("doh response: {}", e)))?;
         let status = resp.status();
         if status != http::StatusCode::OK {
@@ -600,6 +618,7 @@ impl DohUpstream {
                 msg: format!("doh http status {}", status),
                 http_status: Some(status.as_u16()),
                 retry_after,
+                invalidate_conn: false,
             });
         }
         let mut body = resp.into_body();
@@ -607,16 +626,19 @@ impl DohUpstream {
         loop {
             let left = rem();
             if left.is_zero() {
-                return Err(DohFailure::other("doh body timeout".to_string()));
+                return Err(DohFailure::stream_timeout("doh body timeout".to_string()));
             }
             match tokio::time::timeout(left, body.data()).await {
                 Ok(Some(Ok(chunk))) => {
+                    if out.len().saturating_add(chunk.len()) > MAX_DNS_MSG_SIZE {
+                        return Err(DohFailure::other("doh response too large".to_string()));
+                    }
                     out.extend_from_slice(&chunk);
                     let _ = body.flow_control().release_capacity(chunk.len());
                 }
                 Ok(Some(Err(e))) => return Err(DohFailure::other(format!("doh body: {}", e))),
                 Ok(None) => break,
-                Err(_) => return Err(DohFailure::other("doh body timeout".to_string())),
+                Err(_) => return Err(DohFailure::stream_timeout("doh body timeout".to_string())),
             }
         }
         if out.is_empty() {
@@ -636,6 +658,8 @@ mod tests {
         h.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("2"));
         assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(2)));
         h.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("bad"));
+        assert_eq!(parse_retry_after(&h), None);
+        h.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("0"));
         assert_eq!(parse_retry_after(&h), None);
     }
 

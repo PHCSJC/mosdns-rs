@@ -221,8 +221,11 @@ impl DoqUpstream {
                 Ok(body)
             }
             .await;
-            if res.is_err() {
-                self.invalidate_conn(conn_id);
+            // 单流读超时不拆掉健康的多路复用 QUIC 连接（慢/坏域名不应连累其它并发查询）。
+            if let Err(ref e) = res {
+                if e != "doq read timeout" {
+                    self.invalidate_conn(conn_id);
+                }
             }
             res
         })?;

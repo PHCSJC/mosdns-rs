@@ -178,15 +178,23 @@ impl DotUpstream {
         format!("tls://{}:{}", self.host, self.port)
     }
 
-    /// 依次尝试解析出来的每个地址（每个查询最多 2 个），失败就换下一个
-    fn connect(&self, timeout: Duration) -> Result<TlsStream, String> {
-        let cands = self.picker.candidates(timeout)?;
+    /// 依次尝试解析出来的每个地址（每个查询最多 2 个），共享总 deadline，失败就换下一个
+    fn connect(&self, deadline: Instant) -> Result<TlsStream, String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("dot timeout".to_string());
+        }
+        let cands = self.picker.candidates(left)?;
         let mut last = String::from("dot: no address");
         for (k, (idx, sa)) in cands.iter().enumerate() {
             if k >= 2 {
                 break;
             }
-            match self.connect_to(*sa, timeout) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.connect_to(*sa, deadline) {
                 Ok(st) => {
                     self.picker.mark_good(*idx);
                     return Ok(st);
@@ -204,11 +212,19 @@ impl DotUpstream {
         Err(last)
     }
 
-    fn connect_to(&self, sa: SocketAddr, timeout: Duration) -> Result<TlsStream, String> {
-        let tcp = TcpStream::connect_timeout(&sa, timeout)
+    fn connect_to(&self, sa: SocketAddr, deadline: Instant) -> Result<TlsStream, String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("dot connect timeout {}", sa));
+        }
+        let tcp = TcpStream::connect_timeout(&sa, left)
             .map_err(|e| format!("dot connect {}: {}", sa, e))?;
-        tcp.set_read_timeout(Some(timeout)).ok();
-        tcp.set_write_timeout(Some(timeout)).ok();
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("dot handshake timeout {}", sa));
+        }
+        tcp.set_read_timeout(Some(left)).ok();
+        tcp.set_write_timeout(Some(left)).ok();
         tcp.set_nodelay(true).ok();
 
         let name = ServerName::try_from(self.server_name.clone())
@@ -216,8 +232,14 @@ impl DotUpstream {
         let conn = ClientConnection::new(self.tls.clone(), name)
             .map_err(|e| format!("dot tls init: {}", e))?;
         let mut stream = StreamOwned::new(conn, tcp);
-        // 主动握手，失败信息更清晰
+        // 主动握手，每轮按剩余 deadline 收紧超时，防止多步握手叠加超时
         while stream.conn.is_handshaking() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("dot handshake timeout {}", sa));
+            }
+            stream.sock.set_read_timeout(Some(left)).ok();
+            stream.sock.set_write_timeout(Some(left)).ok();
             if let Err(e) = stream.conn.complete_io(&mut stream.sock) {
                 return Err(format!("dot handshake {}: {}", sa, e));
             }
@@ -266,7 +288,7 @@ impl DotUpstream {
             };
             let (mut stream, was_reused) = match reused {
                 Some(s) => (s, true),
-                None => (self.connect(left)?, false),
+                None => (self.connect(deadline)?, false),
             };
             match exchange(&mut stream, &framed, q.id, deadline) {
                 Ok(r) => {

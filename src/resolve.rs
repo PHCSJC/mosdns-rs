@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use std::sync::atomic::{AtomicU16, Ordering};
 
-use crate::dns::{Msg, RData, FLAG_RD, TYPE_A};
+use crate::dns::{normalize_domain, Msg, RData, CLASS_IN, FLAG_RD, TYPE_A};
 
 static BOOTSTRAP_SEQ: AtomicU16 = AtomicU16::new(1);
 
@@ -56,7 +56,19 @@ fn query_a_via(server: SocketAddr, host: &str, timeout: Duration) -> Result<Vec<
         match sock.recv(&mut buf) {
             Ok(n) => {
                 if let Ok(r) = Msg::parse(&buf[..n]) {
-                    if r.id != q.id {
+                    // Align with upstream mosdns bootstrap validation (fc442f4)
+                    if r.id != q.id
+                        || !r.is_response()
+                        || r.opcode() != q.opcode()
+                        || r.question.len() != 1
+                    {
+                        continue;
+                    }
+                    let rq = &r.question[0];
+                    if rq.qtype != TYPE_A
+                        || rq.qclass != CLASS_IN
+                        || normalize_domain(&rq.name) != normalize_domain(host)
+                    {
                         continue;
                     }
                     let mut ips: Vec<IpAddr> = Vec::new();
@@ -253,4 +265,52 @@ fn rotate(addrs: &[SocketAddr], cur: usize) -> Vec<(usize, SocketAddr)> {
             (i, addrs[i])
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{RData, FLAG_QR, RCODE_NOERROR, RR};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn query_a_via_ignores_mismatched_bootstrap_responses() {
+        let srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let q = Msg::parse(&buf[..n]).unwrap();
+            // 1) wrong name -> must be ignored
+            let mut bad_name = q.set_reply(RCODE_NOERROR);
+            bad_name.question[0].name = "other.test.".to_string();
+            bad_name.question[0].raw_labels.clear();
+            bad_name.answer.push(RR {
+                name: "other.test.".to_string(),
+                rtype: TYPE_A,
+                class: CLASS_IN,
+                ttl: 60,
+                rdata: RData::A(Ipv4Addr::new(198, 51, 100, 1)),
+            });
+            srv.send_to(&bad_name.pack(), peer).unwrap();
+            // 2) missing QR flag -> must be ignored
+            let mut bad_qr = bad_name.clone();
+            bad_qr.flags &= !FLAG_QR;
+            bad_qr.question[0].name = q.question[0].name.clone();
+            srv.send_to(&bad_qr.pack(), peer).unwrap();
+            // 3) valid reply
+            let mut good = q.set_reply(RCODE_NOERROR);
+            good.answer.push(RR {
+                name: q.question[0].name.clone(),
+                rtype: TYPE_A,
+                class: CLASS_IN,
+                ttl: 60,
+                rdata: RData::A(Ipv4Addr::new(203, 0, 113, 9)),
+            });
+            srv.send_to(&good.pack(), peer).unwrap();
+        });
+        let ips = query_a_via(addr, "dns.example.test", Duration::from_secs(2)).unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))]);
+        t.join().unwrap();
+    }
 }

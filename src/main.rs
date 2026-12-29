@@ -208,7 +208,14 @@ fn main() {
                     usage();
                     std::process::exit(2);
                 }
-                ipset_bench = Some((args[i + 1].clone(), args[i + 2].parse().unwrap_or(100)));
+                let n: u32 = match args[i + 2].parse() {
+                    Ok(v) if v > 0 => v,
+                    _ => {
+                        eprintln!("invalid count for --ipset-bench: {} (must be integer >= 1)", args[i + 2]);
+                        std::process::exit(2);
+                    }
+                };
+                ipset_bench = Some((args[i + 1].clone(), n));
                 i += 2;
             }
             "--ipset-add" => {
@@ -317,28 +324,45 @@ fn main() {
     let mut fail_per_min: usize = 20;
     let mut log_keep: Option<usize> = None;
     if let Some(l) = root.get("log") {
+        let parse_nonneg_int = |key: &str| -> Option<u64> {
+            let val = l.get(key)?;
+            if matches!(val, yaml::Value::Null) {
+                return None;
+            }
+            match val.as_int() {
+                Some(n) if n >= 0 => Some(n as u64),
+                Some(n) => {
+                    eprintln!("FATAL config field [log.{}] must be >= 0 (got {})", key, n);
+                    std::process::exit(1);
+                }
+                None => {
+                    eprintln!("FATAL config field [log.{}] must be a non-negative integer", key);
+                    std::process::exit(1);
+                }
+            }
+        };
         // 可选：日志轮转（原版 mosdns 不认这两个 key，回滚前需摘掉）
         if let Some(v) = l.get("fail_dir").and_then(|v| v.as_str()) {
             fail_dir = Some(v.to_string());
         }
-        if let Some(v) = l.get("fail_keep_days").and_then(|v| v.as_int()) {
-            fail_keep_days = v as u64;
+        if let Some(v) = parse_nonneg_int("fail_keep_days") {
+            fail_keep_days = v;
         }
-        if let Some(v) = l.get("fail_max_mb").and_then(|v| v.as_int()) {
-            fail_max_mb = v as u64;
+        if let Some(v) = parse_nonneg_int("fail_max_mb") {
+            fail_max_mb = v;
         }
-        if let Some(v) = l.get("fail_per_min").and_then(|v| v.as_int()) {
-            fail_per_min = v as usize;
+        if let Some(v) = parse_nonneg_int("fail_per_min") {
+            fail_per_min = usize::try_from(v).unwrap_or(usize::MAX);
         }
-        if let Some(v) = l.get("max_size_mb").and_then(|v| v.as_int()) {
+        if let Some(v) = parse_nonneg_int("max_size_mb") {
             if v > 0 {
-                log_max_mb = Some(v as u64);
+                log_max_mb = Some(v);
             }
         }
         // keep_files：保留几个轮转文件（只认这个名字）
-        if let Some(v) = l.get("keep_files").and_then(|v| v.as_int()) {
+        if let Some(v) = parse_nonneg_int("keep_files") {
             if v > 0 {
-                log_keep = Some(v as usize);
+                log_keep = Some(usize::try_from(v).unwrap_or(usize::MAX));
             }
         }
         if let Some(v) = l.get("level").and_then(|v| v.as_str()) {
@@ -477,9 +501,12 @@ fn override_port(listen: &str, port: u16) -> String {
         return format!(":{}", port);
     }
     if listen.starts_with('[') {
-        // [::]:53
+        // [::]:53 or [::1]
         if let Some(idx) = listen.rfind("]:") {
             return format!("{}]:{}", &listen[..idx], port);
+        }
+        if listen.ends_with(']') {
+            return format!("{}:{}", listen, port);
         }
     }
     if let Some((host, _)) = listen.rsplit_once(':') {
@@ -537,6 +564,7 @@ fn serve_udp(listen: &str, entry: Arc<dyn Exec>) {
         starts: (0..workers)
             .map(|_| std::sync::atomic::AtomicU64::new(0))
             .collect(),
+        epoch: std::time::Instant::now(),
     });
     for i in 0..workers {
         let p = pool.clone();
@@ -562,7 +590,7 @@ fn serve_udp(listen: &str, entry: Arc<dyn Exec>) {
         // （对齐 Go 的 goroutine 语义；正常负载下不会触发，不产生额外线程开销）。
         let probe = pool.rr.load(Ordering::Relaxed) % n_workers;
         let since = pool.starts[probe].load(Ordering::Relaxed);
-        let blocked = since != 0 && epoch_ms().saturating_sub(since) > 10;
+        let blocked = since != 0 && mono_ms(pool.epoch).saturating_sub(since) > 10;
         if blocked && pool.extra.load(Ordering::Relaxed) < MAX_EXTRA_THREADS {
             pool.extra.fetch_add(1, Ordering::Relaxed);
             let p = pool.clone();
@@ -611,16 +639,14 @@ struct UdpPool {
     qlen: std::sync::atomic::AtomicUsize,
     /// 当前的溢出线程数
     extra: std::sync::atomic::AtomicUsize,
-    /// 每个 worker 开始处理请求的时刻（epoch ms，0 表示空闲）
+    /// 每个 worker 开始处理请求的时刻（相对启动的单调 ms，0 表示空闲）
     starts: Vec<std::sync::atomic::AtomicU64>,
+    epoch: std::time::Instant,
 }
 
 #[inline]
-fn epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+fn mono_ms(epoch: std::time::Instant) -> u64 {
+    epoch.elapsed().as_millis() as u64 + 1
 }
 
 fn udp_workers() -> usize {
@@ -655,7 +681,7 @@ fn udp_worker(pool: Arc<UdpPool>, idx: usize) {
         if let Some((data, peer)) = job {
             pool.qlen.fetch_sub(1, Ordering::Relaxed);
             pool.busy.fetch_add(1, Ordering::Relaxed);
-            pool.starts[idx].store(epoch_ms(), Ordering::Relaxed);
+            pool.starts[idx].store(mono_ms(pool.epoch), Ordering::Relaxed);
             handle_udp(pool.sock.clone(), data, peer, pool.entry.clone());
             pool.starts[idx].store(0, Ordering::Relaxed);
             pool.busy.fetch_sub(1, Ordering::Relaxed);
@@ -892,7 +918,15 @@ fn handle_tcp_conn(mut s: TcpStream, entry: Arc<dyn Exec>) {
             }
         };
         resp.flags |= FLAG_RA;
-        let bytes = resp.pack();
+        let mut bytes = resp.pack();
+        if bytes.len() > u16::MAX as usize {
+            resp.truncate_to(u16::MAX as usize);
+            bytes = resp.pack();
+            if bytes.len() > u16::MAX as usize {
+                log::warn("tcp response exceeded 65535 bytes after truncation, dropping");
+                return;
+            }
+        }
         log_query(&ctx, &resp, "tcp", bytes.len(), elapsed_ms, err_msg.as_deref());
         let mut framed = Vec::with_capacity(bytes.len() + 2);
         framed.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
@@ -900,5 +934,18 @@ fn handle_tcp_conn(mut s: TcpStream, entry: Arc<dyn Exec>) {
         if s.write_all(&framed).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_port_handles_bracketed_ipv6_with_and_without_port() {
+        assert_eq!(override_port("[::1]:53", 15353), "[::1]:15353");
+        assert_eq!(override_port("[::1]", 15353), "[::1]:15353");
+        assert_eq!(override_port(":53", 15353), ":15353");
+        assert_eq!(override_port("127.0.0.1:53", 15353), "127.0.0.1:15353");
     }
 }

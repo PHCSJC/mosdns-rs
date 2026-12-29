@@ -666,7 +666,11 @@ fn write_name(out: &mut Vec<u8>, name: &str, comp: &mut HashMap<Vec<u8>, u16>) {
         out.push(0);
         return;
     }
-    let labels: Vec<&[u8]> = trimmed.split('.').map(|s| s.as_bytes()).collect();
+    let labels: Vec<&[u8]> = trimmed
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes())
+        .collect();
     write_labels(out, &labels, comp);
 }
 
@@ -777,5 +781,17 @@ mod tests {
         // trailing bytes outside rdlen must not satisfy read_name
         pkt.extend_from_slice(b"bcde\x00");
         assert!(Msg::parse(&pkt).is_err());
+    }
+
+    #[test]
+    fn write_name_skips_empty_labels_from_consecutive_dots() {
+        let mut out = Vec::new();
+        let mut comp = HashMap::new();
+        write_name(&mut out, "a..b.", &mut comp);
+        assert_eq!(out, vec![1, b'a', 1, b'b', 0]);
+        let mut out2 = Vec::new();
+        let mut comp2 = HashMap::new();
+        write_name(&mut out2, "...", &mut comp2);
+        assert_eq!(out2, vec![0]);
     }
 }

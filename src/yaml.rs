@@ -166,6 +166,41 @@ fn parse_flow_map(inner: &str) -> Option<Value> {
     Some(Value::Map(pairs))
 }
 
+fn parse_flow_list(inner: &str) -> Value {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (i, ch) in inner.char_indices() {
+        if in_double && escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '{' | '[' if !in_single && !in_double => depth += 1,
+            '}' | ']' if !in_single && !in_double => depth = depth.saturating_sub(1),
+            ',' if !in_single && !in_double && depth == 0 => {
+                let p = inner[start..i].trim();
+                if !p.is_empty() {
+                    out.push(scalar(p));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(scalar(tail));
+    }
+    Value::List(out)
+}
+
 fn scalar(s: &str) -> Value {
     let t = s.trim();
     if t.is_empty() {
@@ -175,6 +210,9 @@ fn scalar(s: &str) -> Value {
         if let Some(m) = parse_flow_map(&t[1..t.len() - 1]) {
             return m;
         }
+    }
+    if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+        return parse_flow_list(&t[1..t.len() - 1]);
     }
     if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
         return Value::Str(unescape_double_quoted(&t[1..t.len() - 1]));
@@ -202,14 +240,33 @@ fn split_key(s: &str) -> Option<(String, String)> {
     let bytes = s.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     for (i, &b) in bytes.iter().enumerate() {
+        if in_double && escaped {
+            escaped = false;
+            continue;
+        }
         match b {
+            b'\\' if in_double => escaped = true,
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
             b':' if !in_single && !in_double => {
                 let rest = &s[i + 1..];
                 if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-                    let key = s[..i].trim().trim_matches('"').trim_matches('\'').to_string();
+                    let raw_key = s[..i].trim();
+                    let key = if raw_key.starts_with('"')
+                        && raw_key.ends_with('"')
+                        && raw_key.len() >= 2
+                    {
+                        unescape_double_quoted(&raw_key[1..raw_key.len() - 1])
+                    } else if raw_key.starts_with('\'')
+                        && raw_key.ends_with('\'')
+                        && raw_key.len() >= 2
+                    {
+                        raw_key[1..raw_key.len() - 1].to_string()
+                    } else {
+                        raw_key.to_string()
+                    };
                     if key.is_empty() {
                         return None;
                     }
@@ -406,5 +463,16 @@ plugins:
     fn unexpected_indentation_errors() {
         let s = "log:\n  level: info\n    bad: 1\n";
         assert!(parse(s).is_err());
+    }
+
+    #[test]
+    fn escaped_double_quoted_key_and_flow_list() {
+        let s = "\"a\\\"b: c\": [1, \"x,y\", true]\n";
+        let v = parse(s).unwrap();
+        let list = v.get("a\"b: c").unwrap().as_list().unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].as_int(), Some(1));
+        assert_eq!(list[1].as_str(), Some("x,y"));
+        assert_eq!(list[2].as_bool(), Some(true));
     }
 }

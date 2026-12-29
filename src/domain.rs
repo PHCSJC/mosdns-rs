@@ -101,7 +101,10 @@ impl DomainSet {
                     self.len += 1;
                 }
             }
-            "regexp" => match Regex::new(&pattern) {
+            "regexp" => match regex::RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+            {
                 Ok(re) => {
                     self.regex.push(re);
                     self.len += 1;
@@ -342,6 +345,7 @@ impl IpSet {
 #[derive(Default)]
 pub struct HostsMap {
     map: HashMap<String, (Vec<Ipv4Addr>, Vec<Ipv6Addr>)>,
+    domains: HashMap<String, (Vec<Ipv4Addr>, Vec<Ipv6Addr>)>,
 }
 
 impl HostsMap {
@@ -351,12 +355,19 @@ impl HostsMap {
             Some(p) => p,
             None => return Err("empty entry".to_string()),
         };
-        let pattern = pattern
-            .strip_prefix("full:")
-            .or_else(|| pattern.strip_prefix("domain:"))
-            .unwrap_or(pattern);
-        let key = normalize_domain(pattern);
-        let e = self.map.entry(key).or_default();
+        let (is_domain, raw_pat) = if let Some(p) = pattern.strip_prefix("domain:") {
+            (true, p)
+        } else if let Some(p) = pattern.strip_prefix("full:") {
+            (false, p)
+        } else {
+            (false, pattern)
+        };
+        let key = normalize_domain(raw_pat);
+        let e = if is_domain {
+            self.domains.entry(key).or_default()
+        } else {
+            self.map.entry(key).or_default()
+        };
         for ip in f {
             let a: IpAddr = ip
                 .parse()
@@ -384,7 +395,24 @@ impl HostsMap {
     }
 
     pub fn lookup(&self, name: &str) -> Option<&(Vec<Ipv4Addr>, Vec<Ipv6Addr>)> {
-        self.map.get(&normalize_domain(name))
+        let norm = normalize_domain(name);
+        if let Some(v) = self.map.get(&norm) {
+            return Some(v);
+        }
+        if self.domains.is_empty() {
+            return None;
+        }
+        // Check deepest matching parent domain (e.g. a.b.example.com -> b.example.com -> example.com)
+        let mut cur = norm.as_str();
+        loop {
+            if let Some(v) = self.domains.get(cur) {
+                return Some(v);
+            }
+            match cur.split_once('.') {
+                Some((_, rest)) => cur = rest,
+                None => return self.domains.get(""),
+            }
+        }
     }
 }
 
@@ -506,5 +534,27 @@ mod tests {
             assert_eq!(set.contains(ip), brute_contains(&set2, ip), "ip={}", ip);
         }
         assert!(set.sorted);
+    }
+
+    #[test]
+    fn domain_regexp_is_case_insensitive_and_hosts_domain_matches_subdomains() {
+        let mut ds = DomainSet::new();
+        ds.add("regexp:^FOO-[0-9]+\\.BAR\\.COM$", "domain").unwrap();
+        assert!(ds.matches("foo-123.bar.com."));
+        assert!(ds.matches("FOO-9.bar.com."));
+
+        let mut hm = HostsMap::default();
+        hm.add("full:exact.test 1.1.1.1").unwrap();
+        hm.add("domain:sub.test 2.2.2.2").unwrap();
+        assert!(hm.lookup("exact.test.").is_some());
+        assert!(hm.lookup("a.exact.test.").is_none());
+        assert_eq!(
+            hm.lookup("sub.test.").unwrap().0,
+            vec!["2.2.2.2".parse::<Ipv4Addr>().unwrap()]
+        );
+        assert_eq!(
+            hm.lookup("a.b.sub.test.").unwrap().0,
+            vec!["2.2.2.2".parse::<Ipv4Addr>().unwrap()]
+        );
     }
 }

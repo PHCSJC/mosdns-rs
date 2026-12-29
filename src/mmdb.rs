@@ -266,11 +266,15 @@ impl Mmdb {
                 Value::Str(s)
             }
             3 => {
+                let end = p.checked_add(size).ok_or("mmdb double overflow")?;
+                if end > limit {
+                    return Err("mmdb double out of range".to_string());
+                }
                 let mut b = [0u8; 8];
                 for i in 0..size.min(8) {
                     b[i] = self.byte(p + i)?;
                 }
-                p = p.checked_add(size).ok_or("mmdb double overflow")?;
+                p = end;
                 Value::Double(f64::from_be_bytes(b))
             }
             4 => {
@@ -287,8 +291,15 @@ impl Mmdb {
                 Value::Bytes(v)
             }
             5 | 6 | 9 | 10 => {
+                if size > 16 {
+                    return Err(format!("mmdb uint too large: {} bytes", size));
+                }
+                let end = p.checked_add(size).ok_or("mmdb uint overflow")?;
+                if end > limit {
+                    return Err("mmdb uint out of range".to_string());
+                }
                 let v = self.be(p, size)?;
-                p = p.checked_add(size).ok_or("mmdb uint overflow")?;
+                p = end;
                 Value::Uint(v)
             }
             7 => {
@@ -333,16 +344,19 @@ impl Mmdb {
                 Value::Array(arr)
             }
             14 => {
-                let v = self.byte(p)? != 0;
-                p += 1;
-                Value::Bool(v)
+                // Per MMDB spec: boolean has no payload bytes; value is stored in size (0=false, 1=true).
+                Value::Bool(size != 0)
             }
             15 => {
+                let end = p.checked_add(size).ok_or("mmdb float overflow")?;
+                if end > limit {
+                    return Err("mmdb float out of range".to_string());
+                }
                 let mut b = [0u8; 4];
                 for i in 0..size.min(4) {
                     b[i] = self.byte(p + i)?;
                 }
-                p = p.checked_add(size).ok_or("mmdb float overflow")?;
+                p = end;
                 Value::Float(f32::from_be_bytes(b))
             }
             other => return Err(format!("unsupported mmdb data type {}", other)),
@@ -351,29 +365,38 @@ impl Mmdb {
     }
 
     fn skip(&self, off: usize, base: usize) -> Result<usize, String> {
+        self.skip_depth(off, base, 0)
+    }
+
+    fn skip_depth(&self, off: usize, base: usize, depth: usize) -> Result<usize, String> {
+        if depth > 32 {
+            return Err("mmdb skip recursion limit exceeded".to_string());
+        }
         let b0 = self.byte(off)?;
         if b0 >> 5 == 1 {
             let ps = (b0 >> 3) & 0x3;
-            return Ok(off + 1 + [1usize, 2, 3, 4][ps as usize]);
+            return off
+                .checked_add(1 + [1usize, 2, 3, 4][ps as usize])
+                .ok_or_else(|| "mmdb pointer skip overflow".to_string());
         }
         let (typ, size, mut p) = self.ctrl(off)?;
         match typ {
             2 | 3 | 4 | 5 | 6 | 9 | 10 | 15 => {
-                p += size;
+                p = p.checked_add(size).ok_or("mmdb skip overflow")?;
             }
             7 => {
                 for _ in 0..size {
-                    p = self.skip(p, base)?;
-                    p = self.skip(p, base)?;
+                    p = self.skip_depth(p, base, depth + 1)?;
+                    p = self.skip_depth(p, base, depth + 1)?;
                 }
             }
             11 => {
                 for _ in 0..size {
-                    p = self.skip(p, base)?;
+                    p = self.skip_depth(p, base, depth + 1)?;
                 }
             }
             14 => {
-                p += size;
+                // Boolean carries no payload bytes; size encodes the value.
             }
             other => return Err(format!("unsupported mmdb data type {}", other)),
         }
@@ -526,7 +549,10 @@ impl Mmdb {
                     ]) as usize
                 }
             };
-            p = base + ptr;
+            p = base.checked_add(ptr).ok_or("mmdb pointer overflow")?;
+            if p >= self.meta_start {
+                return Err("mmdb pointer beyond data section".to_string());
+            }
         }
         Err("too many pointer redirections".to_string())
     }
@@ -598,6 +624,12 @@ impl Mmdb {
                     }
                 }
             }
+            if self.ip_version == 4 && depth <= 32 {
+                let ip = (prefix >> 96) as u32;
+                set.add_v4_prefix(ip, depth);
+                st.v4 += 1;
+                continue;
+            }
             if depth >= 96 {
                 let top = prefix >> 32; // 高 96 位
                 if top == 0xffff || top == 0 {
@@ -632,6 +664,10 @@ impl Mmdb {
                     Some(iso) if iso.eq_ignore_ascii_case(cc) => {}
                     _ => continue,
                 }
+            }
+            if self.ip_version == 4 && depth <= 32 {
+                v4.push(((prefix >> 96) as u32, depth));
+                continue;
             }
             if depth >= 96 {
                 let top = prefix >> 32;
@@ -761,5 +797,34 @@ mod tests {
         // Self-referential pointer (type 1, ps=0, offset=0 -> points back to base + 0)
         let db2 = dummy_mmdb(vec![0x20, 0x00]);
         assert!(db2.decode(16, 16).is_err());
+    }
+
+    #[test]
+    fn decode_and_skip_boolean_consume_zero_payload_bytes() {
+        // Extended type 14 (byte 7 -> 7+7=14): size=0 (false), size=1 (true), followed by string "ok"
+        let db = dummy_mmdb(vec![0x00, 0x07, 0x01, 0x07, (2 << 5) | 2, b'o', b'k']);
+        let (v0, p1) = db.decode(16, 16).unwrap();
+        assert!(matches!(v0, Value::Bool(false)));
+        assert_eq!(p1, 18);
+        assert_eq!(db.skip(16, 16).unwrap(), 18);
+        let (v1, p2) = db.decode(p1, 16).unwrap();
+        assert!(matches!(v1, Value::Bool(true)));
+        assert_eq!(p2, 20);
+        assert_eq!(db.skip(p1, 16).unwrap(), 20);
+        let (v2, _) = db.decode(p2, 16).unwrap();
+        assert_eq!(v2.as_str(), Some("ok"));
+    }
+
+    #[test]
+    fn skip_rejects_deep_nesting() {
+        let mut nested = Vec::new();
+        for _ in 0..40 {
+            nested.push(0x01); // extended type, size=1
+            nested.push(4);    // 4 + 7 = 11 (array)
+        }
+        nested.push(0x00);
+        nested.push(0x07); // bool false leaf
+        let db = dummy_mmdb(nested);
+        assert!(db.skip(16, 16).is_err());
     }
 }

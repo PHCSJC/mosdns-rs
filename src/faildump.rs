@@ -256,7 +256,7 @@ fn cleanup(dir: &Path, keep_days: u64, max_total: u64) {
         let mtime = md.modified().unwrap_or(now);
         // 超期直接删
         if let Ok(age) = now.duration_since(mtime) {
-            if age > Duration::from_secs(keep_days * 86400) {
+            if age > Duration::from_secs(keep_days.saturating_mul(86400)) {
                 let _ = fs::remove_file(&p);
                 continue;
             }
@@ -339,6 +339,25 @@ mod tests {
             st.last_cleanup.elapsed() < Duration::from_secs(5),
             "维护完成后应刷新last_cleanup，写入路径无需重复清理"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_huge_keep_days_does_not_overflow() {
+        let tag = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mosdns-rs-faildump-overflow-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("keep.txt");
+        fs::write(&f, b"keep").unwrap();
+        cleanup(&dir, u64::MAX, 1024 * 1024);
+        assert!(f.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

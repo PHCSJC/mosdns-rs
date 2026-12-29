@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
@@ -17,6 +17,8 @@ use crate::log;
 use crate::resolve;
 
 const H3_ALPN: &[u8] = b"h3";
+const DOH3_MAX_INFLIGHT: usize = 4;
+const MAX_DNS_MSG_SIZE: usize = 65535;
 const COOLDOWN_429_DEFAULT_SECS: u64 = 1;
 const COOLDOWN_429_MAX_SECS: u64 = 30;
 const COOLDOWN_5XX_BASE_MS: u64 = 500;
@@ -47,6 +49,7 @@ struct H3Failure {
     msg: String,
     http_status: Option<u16>,
     retry_after: Option<Duration>,
+    invalidate_conn: bool,
 }
 
 impl H3Failure {
@@ -55,6 +58,29 @@ impl H3Failure {
             msg,
             http_status: None,
             retry_after: None,
+            invalidate_conn: true,
+        }
+    }
+
+    fn stream_timeout(msg: String) -> H3Failure {
+        H3Failure {
+            msg,
+            http_status: None,
+            retry_after: None,
+            invalidate_conn: false,
+        }
+    }
+}
+
+struct H3Permit<'a> {
+    owner: &'a DohH3Upstream,
+}
+
+impl Drop for H3Permit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.owner.inflight.lock() {
+            *g = g.saturating_sub(1);
+            self.owner.inflight_cv.notify_one();
         }
     }
 }
@@ -65,7 +91,10 @@ fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
         .to_str()
         .ok()?
         .trim();
-    s.parse::<u64>().ok().map(Duration::from_secs)
+    s.parse::<u64>()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
 }
 
 fn cooldown_delay(status: u16, retry_after: Option<Duration>, level: u32) -> Duration {
@@ -102,6 +131,9 @@ pub struct DohH3Upstream {
     picker: resolve::AddrPicker,
     backoff: Mutex<BackoffState>,
     five_xx: Mutex<(usize, u32)>,
+    inflight: Mutex<usize>,
+    inflight_cv: Condvar,
+    max_inflight: usize,
 }
 
 impl DohH3Upstream {
@@ -150,7 +182,36 @@ impl DohH3Upstream {
             picker: resolve::AddrPicker::new(host, port, bootstrap),
             backoff: Mutex::new(BackoffState::default()),
             five_xx: Mutex::new((usize::MAX, 0)),
+            inflight: Mutex::new(0),
+            inflight_cv: Condvar::new(),
+            max_inflight: DOH3_MAX_INFLIGHT,
         }))
+    }
+
+    fn acquire_permit(&self, deadline: Instant) -> Result<H3Permit<'_>, String> {
+        let mut g = self
+            .inflight
+            .lock()
+            .map_err(|_| "doh3 inflight lock poisoned".to_string())?;
+        loop {
+            if *g < self.max_inflight {
+                *g += 1;
+                return Ok(H3Permit { owner: self });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "doh3 concurrency limit reached (max {}, wait timeout)",
+                    self.max_inflight
+                ));
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (ng, _) = self
+                .inflight_cv
+                .wait_timeout(g, wait)
+                .map_err(|_| "doh3 inflight condvar poisoned".to_string())?;
+            g = ng;
+        }
     }
 
     fn endpoint_for(&self, sa: SocketAddr) -> Result<quinn::Endpoint, String> {
@@ -319,6 +380,10 @@ impl DohH3Upstream {
         if let Some(e) = self.cooldown_error() {
             return Err(e);
         }
+        let _permit = self.acquire_permit(deadline)?;
+        if let Some(e) = self.cooldown_error() {
+            return Err(e);
+        }
         let bytes = q.pack();
         for attempt in 0..2 {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -421,7 +486,9 @@ impl DohH3Upstream {
                             e.msg
                         });
                     }
-                    self.invalidate_client(conn_id);
+                    if e.invalidate_conn {
+                        self.invalidate_client(conn_id);
+                    }
                     if attempt == 1 {
                         return Err(e.msg);
                     }
@@ -479,11 +546,11 @@ impl DohH3Upstream {
 
         let left = rem();
         if left.is_zero() {
-            return Err(H3Failure::other("doh3 response timeout".to_string()));
+            return Err(H3Failure::stream_timeout("doh3 response timeout".to_string()));
         }
         let resp = tokio::time::timeout(left, stream.recv_response())
             .await
-            .map_err(|_| H3Failure::other("doh3 response timeout".to_string()))?
+            .map_err(|_| H3Failure::stream_timeout("doh3 response timeout".to_string()))?
             .map_err(|e| H3Failure::other(format!("doh3 response: {}", e)))?;
         let status = resp.status();
         if status != http::StatusCode::OK {
@@ -492,18 +559,22 @@ impl DohH3Upstream {
                 msg: format!("doh3 http status {}", status),
                 http_status: Some(status.as_u16()),
                 retry_after,
+                invalidate_conn: false,
             });
         }
         let mut out = Vec::new();
         loop {
             let left = rem();
             if left.is_zero() {
-                return Err(H3Failure::other("doh3 body timeout".to_string()));
+                return Err(H3Failure::stream_timeout("doh3 body timeout".to_string()));
             }
             match tokio::time::timeout(left, stream.recv_data()).await {
                 Ok(Ok(Some(mut chunk))) => {
                     while chunk.has_remaining() {
                         let seg = chunk.chunk();
+                        if out.len().saturating_add(seg.len()) > MAX_DNS_MSG_SIZE {
+                            return Err(H3Failure::other("doh3 response too large".to_string()));
+                        }
                         out.extend_from_slice(seg);
                         let n = seg.len();
                         chunk.advance(n);
@@ -511,7 +582,7 @@ impl DohH3Upstream {
                 }
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => return Err(H3Failure::other(format!("doh3 body: {}", e))),
-                Err(_) => return Err(H3Failure::other("doh3 body timeout".to_string())),
+                Err(_) => return Err(H3Failure::stream_timeout("doh3 body timeout".to_string())),
             }
         }
         if out.is_empty() {
